@@ -17,7 +17,7 @@ def adapter():
                  auto_thread=False, free_response_rooms=[ROOM])
     bot = MatrixAdapter(PlatformConfig(enabled=True, extra=extra))
     bot._is_dm_room = AsyncMock(return_value=False)
-    bot._resolve_room_identity = AsyncMock(return_value=MagicMock(display_name="Updates"))
+    bot._resolve_room_identity = AsyncMock(return_value=MagicMock(display_name="Updates", joined_member_count=2))
     bot._get_display_name = AsyncMock(return_value="Andrew")
     bot._background_read_receipt = MagicMock()
     return bot

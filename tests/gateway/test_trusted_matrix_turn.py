@@ -1389,7 +1389,7 @@ async def test_runner_external_turn_rejects_unserved_profile_route_before_send()
 
 @pytest.mark.asyncio
 async def test_busy_trusted_turn_does_not_consume_pending_clarify(monkeypatch):
-    from tools import clarify_gateway
+    from approval import clarify_gateway
 
     class _Adapter(BasePlatformAdapter):
         async def connect(self, *, is_reconnect=False):

@@ -11,6 +11,7 @@ import pytest_asyncio
 
 from gateway.config import PlatformConfig
 from gateway.platforms.event import MessageType
+from plugins.platforms.matrix import adapter as matrix_adapter
 from plugins.platforms.matrix.adapter import MatrixAdapter
 from plugins.platforms.matrix import voice_mention
 
@@ -21,7 +22,7 @@ BOT = "@hermes:example.org"
 
 
 @pytest_asyncio.fixture
-async def adapter():
+async def adapter(monkeypatch):
     instance = MatrixAdapter(PlatformConfig(enabled=True, extra={
         "homeserver": "https://matrix.example.org", "user_id": BOT,
         "require_mention": True, "session_scope": "room",
@@ -34,6 +35,11 @@ async def adapter():
     instance._get_display_name = AsyncMock(return_value="Alice")
     instance._background_read_receipt = Mock()
     instance._client = SimpleNamespace(download_media=AsyncMock(return_value=b"voice payload"))
+
+    async def download(client, url, _limit):  # upstream's capped download, routed to the mock client
+        return await client.download_media(url)
+
+    monkeypatch.setattr(matrix_adapter, "download_mxc_capped", download)
     instance.handle_message = AsyncMock()
     yield instance
     await instance.cancel_background_tasks()
