@@ -11,6 +11,7 @@ import pytest
 from gateway.config import PlatformConfig
 from gateway.platforms.event import MessageType
 from gateway.session import build_session_key
+from plugins.platforms.matrix import adapter as matrix_adapter
 from plugins.platforms.matrix.adapter import MatrixAdapter
 
 
@@ -20,7 +21,11 @@ BOT = "@hermes:example.org"
 
 
 @pytest.fixture
-def adapter():
+def adapter(monkeypatch):
+    async def download(client, url, _limit):  # upstream's capped download, routed to the mock client
+        return await client.download_media(url)
+
+    monkeypatch.setattr(matrix_adapter, "download_mxc_capped", download)
     instance = MatrixAdapter(PlatformConfig(enabled=True, extra={
         "homeserver": "https://matrix.example.org",
         "user_id": BOT,
