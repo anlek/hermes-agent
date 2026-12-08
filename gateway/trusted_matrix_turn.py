@@ -228,7 +228,7 @@ class _TurnCache:
         ttl_seconds: float = 900.0,
         max_response_bytes: int = 64 * 1024 * 1024,
     ) -> None:
-        self._store: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
+        self._store: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._inflight: dict[str, dict[str, Any]] = {}
         self._max_items = max_items
         self._ttl_seconds = ttl_seconds
@@ -584,7 +584,7 @@ async def synthesize_local_kokoro_wav(text: str) -> bytes:
         if worker is not None and not worker.done():
             try:
                 await asyncio.wait_for(asyncio.shield(worker), timeout=5.0)
-            except (asyncio.TimeoutError, Exception):
+            except (TimeoutError, Exception):
                 pass
         raise
     except Exception as exc:
@@ -889,7 +889,7 @@ class TrustedMatrixTurnIngress:
                     _run_turn(),
                     timeout=self._timeout_seconds,
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 return _error(504, "turn_timeout", "Matrix turn timed out.")
             except ExternalTurnUnavailable as exc:
                 if exc.code == "request_in_progress":
