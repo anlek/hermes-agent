@@ -2845,3 +2845,31 @@ async def test_compression_exhausted_turn_defers_trusted_queued_head(trusted_sou
     # The steer takes the head slot for the fresh session; the trusted request queues behind it.
     assert adapter._pending_messages["key"].text == "accepted steer"
     assert runner._session_state("key").conversation.queued_events[0] is head
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_turn_error_notice_skipped_only_for_cancelled_trusted_turn(cancelled):
+    import contextlib
+
+    sent = []
+
+    class _Adapter:
+        name = "fake"
+        _delivery_cancelled = staticmethod(BasePlatformAdapter._delivery_cancelled)
+
+        def _media_delivery_scope(self, _source):
+            return contextlib.nullcontext()
+
+        def warning_text(self, detailed, _fallback, **_kw):
+            return detailed
+
+        async def send(self, chat_id, content, metadata=None):
+            sent.append(content)
+
+    event = SimpleNamespace(
+        source=SimpleNamespace(platform=Platform.MATRIX, chat_id="!room:example.org", thread_id=None),
+        raw_message=None, internal=True,
+        metadata={"external_turn_request_id": "r1", "external_turn_cancelled": cancelled})
+    await BasePlatformAdapter._notify_turn_error(_Adapter(), event, RuntimeError("boom"))
+    assert len(sent) == (0 if cancelled else 1)

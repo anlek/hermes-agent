@@ -4224,11 +4224,12 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         a failing notice is logged, never raised). Returns the thread metadata used."""
         _thread_metadata = None
         try:
-            _thread_metadata = dict(_thread_metadata_for_event(event) or {})
-            if (event.metadata or {}).get("external_turn_request_id"):
+            _thread_metadata = _thread_metadata_for_event(event)
+            if (event.metadata or {}).get("external_turn_request_id"):  # a trusted turn may be cancelled
+                _thread_metadata = dict(_thread_metadata or {})
                 _thread_metadata["_external_turn_cancel_check"] = lambda: event.metadata.get("external_turn_cancelled", False)
-            if self._delivery_cancelled(_thread_metadata):
-                return _thread_metadata
+                if self._delivery_cancelled(_thread_metadata):
+                    return _thread_metadata
             # Only the policy reads bind the routed profile; the send stays in the launch scope
             # as before, so delivery bookkeeping keeps landing where boot-time recovery reads it.
             with self._media_delivery_scope(event.source):
