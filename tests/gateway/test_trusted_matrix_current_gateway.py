@@ -354,3 +354,56 @@ async def test_cancelled_trusted_image_posts_no_caption_or_download_warning(monk
     )
     assert result.success is False
     matrix._client.send_message_event.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_busy_shared_runtime_trusted_turn_completes_its_http_caller():
+    """A trusted turn arriving while the first answer's Matrix send is in flight still resolves."""
+    from gateway.platforms.base import MessageEvent
+    from gateway.session import SessionSource
+
+    runner, matrix = make_gateway()
+    runner.session_authority = SimpleNamespace()  # upstream's shared runtime owns busy input
+    final_entered, release = asyncio.Event(), asyncio.Event()
+    answers = []
+
+    async def send(room, kind, content):
+        text = content.get("body", "")
+        if text == "first answer":
+            final_entered.set()
+            await release.wait()
+        if text:
+            answers.append(text)
+        return "$" + str(len(answers))
+
+    matrix._client.send_message_event.side_effect = send
+
+    async def model(event):
+        return event.text.split(": ")[1] + " answer"
+
+    runner._handle_message = model
+    runner._admit_primary_source = lambda source, default_home: default_home
+    matrix.set_message_handler(runner._primary_message_handler())
+    matrix.set_busy_session_handler(runner._primary_busy_session_handler())
+
+    def event(text):
+        return MessageEvent(
+            text=text,
+            source=SessionSource(
+                platform=Platform.MATRIX, chat_type="group", chat_id=HELIX_SUPPORT_ROOM_ID
+            ),
+        )
+
+    first = asyncio.create_task(runner.process_external_turn("one", event("first")))
+    try:
+        await asyncio.wait_for(final_entered.wait(), 3)
+        second = asyncio.create_task(runner.process_external_turn("two", event("second")))
+        await asyncio.sleep(0.05)
+        release.set()
+        result = await asyncio.wait_for(second, 3)
+        assert result.answer == "second answer"
+        assert (await first).answer == "first answer"
+    finally:
+        release.set()
+        await asyncio.gather(first, return_exceptions=True)
+        await matrix.cancel_background_tasks()

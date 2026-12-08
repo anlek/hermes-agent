@@ -3942,8 +3942,10 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
     async def _handle_message_while_active(self, event: MessageEvent, session_key: str) -> None:
         """Route a message that arrived while ``session_key`` is busy: bypass
         commands / clarify replies dispatch inline, everything else is queued."""
-        # The shared runtime's durable FIFO replaces the adapter's busy-message slot.
-        if self._shared_runtime_owns_input(event):
+        # The shared runtime's durable FIFO replaces the adapter's busy-message slot. A trusted turn
+        # keeps the slot: only its drain (_process_message_in_task) resolves the HTTP caller's future.
+        trusted = event.internal and (event.metadata or {}).get("external_turn_request_id")
+        if self._shared_runtime_owns_input(event) and not trusted:
             from gateway.session_ingress_burst import dispatch_busy_burst
             await dispatch_busy_burst(self, event, session_key)  # main's photo/text burst merge
             return
@@ -3971,7 +3973,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         # discarded.  Same shape as the /approve deadlock fix (PR #4926): agent thread
         # blocked on Event.wait, message must reach the resolver before being a new turn.
         # See #4926.
-        if not cmd and event.allow_gateway_control and not (event.internal and (event.metadata or {}).get("external_turn_request_id")):
+        if not cmd and event.allow_gateway_control and not trusted:
             try:
                 from approval import clarify_gateway as _clarify_mod
                 _has_text_clarify = _clarify_mod.get_pending_for_session(
