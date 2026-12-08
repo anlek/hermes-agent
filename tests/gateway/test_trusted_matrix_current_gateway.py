@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import contextlib
 import io
 import json
 import wave
@@ -520,6 +521,41 @@ async def test_spoken_request_never_overtakes_earlier_typed_text(monkeypatch):
 
 
 
+async def spoken_behind_typed(runner, matrix, hold, scenario):
+    """Start a spoken request while a typed turn holds the model; returns (HTTP call, release).
+
+    ``drained``: the typed turn was drained from the shared runtime's FIFO, outside the adapter's
+    session slot, before the spoken request arrived. ``late``: typed text sent just after the spoken
+    turn entered the adapter starts first, so the runner hands the spoken turn back to the adapter's
+    slot and the adapter retries it with backoff."""
+    if scenario == "drained":
+        first_started, first_finish = hold("first")
+        queued_started, release = hold("queued")
+        await matrix.handle_message(typed(matrix, "first", 1))
+        await asyncio.wait_for(first_started.wait(), 10)
+        await asyncio.wait_for(matrix.handle_message(typed(matrix, "queued", 2)), 10)
+        first_finish.set()
+        await asyncio.wait_for(queued_started.wait(), 10)
+        return asyncio.create_task(runner.process_external_turn("spoken", spoken("question"))), release
+    later_started, release = hold("later")
+    original = matrix._client.send_message_event.side_effect
+    reacting, go = asyncio.Event(), asyncio.Event()
+
+    async def send(*args):
+        if args[2].get("m.relates_to", {}).get("event_id") == "$input" and not go.is_set():
+            reacting.set()
+            await go.wait()
+        return original(*args)
+
+    matrix._client.send_message_event.side_effect = send
+    call = asyncio.create_task(runner.process_external_turn("spoken", spoken("question")))
+    await asyncio.wait_for(reacting.wait(), 10)
+    await asyncio.wait_for(matrix.handle_message(typed(matrix, "later", 1)), 10)
+    await asyncio.wait_for(later_started.wait(), 10)
+    go.set()
+    return call, release
+
+
 def pause_native_admission(monkeypatch, runner, text):
     """Hold the typed input *text* inside native admission, before its SQLite commit."""
     authority = runner.session_authority
@@ -533,6 +569,48 @@ def pause_native_admission(monkeypatch, runner, text):
 
     monkeypatch.setattr(authority, "_admit_native", paused)
     return admitting, go
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["drained", "late"])
+async def test_spoken_request_timeout_never_interrupts_a_typed_turn(monkeypatch, scenario):
+    """The HTTP timeout of a spoken request waiting behind a typed turn must not interrupt the
+    typed turn: only the model turn running that request ID may be interrupted."""
+    from agent import interrupt_compat
+
+    runner, matrix, executed, hold = await shared_runtime_gateway(monkeypatch)
+    interrupts = []
+    monkeypatch.setattr(interrupt_compat, "request_hard_interrupt",
+                        lambda agent, *args, **kwargs: interrupts.append(agent))
+    requeue, requeuing, unblock = runner._hm_handle_running_session_message, asyncio.Event(), asyncio.Event()
+
+    async def held_requeue(event, source, key):
+        if event.internal:  # the spoken turn is the adapter's active event while this runs
+            requeuing.set()
+            await unblock.wait()
+        return await requeue(event, source, key)
+
+    monkeypatch.setattr(runner, "_hm_handle_running_session_message", held_requeue)
+    call, release = None, asyncio.Event()
+    try:
+        call, release = await spoken_behind_typed(runner, matrix, hold, scenario)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(requeuing.wait(), 1.0)
+        call.cancel()  # what the HTTP route's timeout does
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        assert interrupts == []
+        unblock.set()
+        release.set()
+        await asyncio.sleep(0.5)
+        assert "Andrew (spoken): question" not in executed
+    finally:
+        unblock.set()
+        release.set()
+        if call is not None:
+            await asyncio.gather(call, return_exceptions=True)
+        await matrix.cancel_background_tasks()
+        await asyncio.to_thread(runner.session_store.close_all_db_handles)
 
 
 @pytest.mark.asyncio

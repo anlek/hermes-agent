@@ -1257,7 +1257,7 @@ async def test_active_external_turn_timeout_interrupts_agent_without_releasing_l
     )
     agent = MagicMock()
     state = SimpleNamespace(
-        turn=SimpleNamespace(agent=agent),
+        turn=TurnState(agent=agent, event=event),
         conversation=SimpleNamespace(queued_events=[]),
     )
     runner.__dict__["_delivery_adapter_for"] = lambda _source: adapter

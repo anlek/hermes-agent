@@ -220,20 +220,18 @@ class GatewayExternalTurnMixin:
                 if not matches(candidate)
             ]
 
-        active = adapter.__dict__.get("_active_session_events", {}).get(session_key)
-        if matches(active):
+        # Only the model turn running this request: the adapter's active event can be a spoken turn
+        # about to be handed back to its queue while a typed turn holds the model.
+        active_state = self._peek_session_state(session_key)
+        turn = active_state.turn if active_state is not None else None
+        if turn is not None and turn.agent is not None and matches(turn.running_event()):
             from agent.interrupt_compat import request_hard_interrupt
             from gateway.run import _INTERRUPT_REASON_TIMEOUT
 
-            active_state = self._peek_session_state(session_key)
-            running_agent = (
-                active_state.turn.agent if active_state is not None else None
+            request_hard_interrupt(
+                turn.agent, _INTERRUPT_REASON_TIMEOUT,
+                tool_reason="trusted matrix turn timeout",
             )
-            if running_agent is not None:
-                request_hard_interrupt(
-                    running_agent, _INTERRUPT_REASON_TIMEOUT,
-                    tool_reason="trusted matrix turn timeout",
-                )
 
     async def _wait_for_earlier_input(self, adapter: Any, event: MessageEvent, session_key: str) -> None:
         """A spoken request is no FIFO row, so before it enters the adapter it waits here until its
