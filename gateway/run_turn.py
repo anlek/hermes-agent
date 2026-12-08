@@ -1123,6 +1123,12 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             return
         turn_state = self._session_state(session_key).turn
         turn_state.agent, turn_state.ctx = agent_holder[0], turn_ctx
+        running = turn_state.running_event()
+        if running is not None and (running.metadata or {}).get("external_turn_cancelled"):
+            # A spoken request that timed out during setup, when no agent could take the interrupt.
+            from agent.interrupt_compat import request_hard_interrupt
+            from gateway.run import _INTERRUPT_REASON_TIMEOUT
+            request_hard_interrupt(agent_holder[0], _INTERRUPT_REASON_TIMEOUT, tool_reason="trusted matrix turn timeout")
         if self._draining:
             self._update_runtime_status("draining")
 

@@ -120,18 +120,27 @@ class GatewayExternalTurnMixin:
             )
         future = asyncio.get_running_loop().create_future()
         futures[request_id] = future
+        spoken_events = self.__dict__.setdefault("_external_turn_events", {})
+        spoken_events[request_id] = event
+
+        def stopped() -> None:  # a /stop or /new settled this request meanwhile (_stop_spoken_requests)
+            if future.done():
+                raise cast(BaseException, future.exception())
 
         spoken_text = f"Andrew (spoken): {event.text.strip()}"
         event.text = spoken_text
         event.internal = True
         event.metadata["external_turn_request_id"] = request_id
         event.metadata["external_turn_force_non_streaming"] = True
+        # Its conversation for /stop and /new until the posted input's own source is built below.
+        event.metadata["external_turn_route"] = self._session_key_for_source(preflight_source)
         order = self.__dict__.setdefault("_external_turn_order", {})
         # Spoken requests keep arrival order per room. The lock is taken before the input is posted:
         # the conversation's session key is only known after the awaits below.
         room_order = order.setdefault(source.chat_id, asyncio.Lock())
         try:
             async with room_order:
+                stopped()
                 ensure_external_turn_available(self)
                 input_result = await adapter.send(source.chat_id, spoken_text)
                 if not input_result.success or not input_result.message_id:
@@ -164,7 +173,9 @@ class GatewayExternalTurnMixin:
                 event.message_id = input_result.message_id
                 source.message_id = input_result.message_id
                 session_key = _session_key(adapter, event)
+                event.metadata["external_turn_route"] = self._session_key_for_source(source)
                 await self._wait_for_earlier_input(adapter, event, session_key)
+                stopped()
                 await adapter.handle_message(event)
             if not getattr(event, "_gateway_accepted", False):
                 raise ExternalTurnUnavailable(
@@ -189,8 +200,25 @@ class GatewayExternalTurnMixin:
                 future.cancel()
             if futures.get(request_id) is future:
                 futures.pop(request_id, None)
+            if spoken_events.get(request_id) is event:
+                spoken_events.pop(request_id, None)
 
-    async def _cancel_external_turn_work(self, event: MessageEvent) -> None:
+    async def _stop_spoken_requests(self, session_key: str) -> None:
+        """/stop and /new: spoken requests that arrived before the command in this conversation never
+        run. Their HTTP callers get ``turn_stopped`` at once; one whose answer is already being sent
+        to Matrix finishes."""
+        futures = self.__dict__.get("_external_turn_futures") or {}
+        for request_id, event in list((self.__dict__.get("_external_turn_events") or {}).items()):
+            metadata = event.metadata or {}
+            if metadata.get("external_turn_route") != session_key or metadata.get("external_turn_delivery_started"):
+                continue
+            future = futures.get(request_id)
+            if future is not None and not future.done():
+                future.set_exception(ExternalTurnUnavailable(
+                    "turn_stopped", "Stopped by /stop or /new in this conversation."))
+            await self._cancel_external_turn_work(event, interrupt=False)  # the command stops a running turn
+
+    async def _cancel_external_turn_work(self, event: MessageEvent, *, interrupt: bool = True) -> None:
         """Remove or interrupt only the timed-out trusted turn."""
         adapter = cast(Any, self._delivery_adapter_for(event.source))
         event.metadata["external_turn_cancelled"] = True
@@ -227,7 +255,7 @@ class GatewayExternalTurnMixin:
         # about to be handed back to its queue while a typed turn holds the model.
         active_state = self._peek_session_state(session_key)
         turn = active_state.turn if active_state is not None else None
-        if turn is not None and turn.agent is not None and matches(turn.running_event()):
+        if interrupt and turn is not None and turn.agent is not None and matches(turn.running_event()):
             from agent.interrupt_compat import request_hard_interrupt
             from gateway.run import _INTERRUPT_REASON_TIMEOUT
 
@@ -238,15 +266,22 @@ class GatewayExternalTurnMixin:
 
     async def _wait_for_earlier_input(self, adapter: Any, event: MessageEvent, session_key: str) -> None:
         """A spoken request is no FIFO row, so before it enters the adapter it waits here until its
-        conversation holds nothing that arrived before it: no busy input still short of its commit,
-        no running turn, no queued or started row. Waiting outside the adapter sends no reactions and
-        leaves nothing queued that a timeout or teardown must find. Only this conversation counts.
-        Typed text sent after it may still run first (accepted)."""
+        conversation holds nothing that arrived before it: no typed text in the adapter's text batch,
+        no busy input still short of its commit, no running turn, no queued or started row. Waiting
+        outside the adapter sends no reactions and leaves nothing queued that a timeout or teardown
+        must find. Only this conversation counts. Typed text sent after it may still run first
+        (accepted). A /stop or /new ends the wait (``_stop_spoken_requests``)."""
         from gateway.session_authorities import active_authority, admission_owner
         from gateway.session_ingress_burst import inputs_pending
         from gateway.session_persistence import authority_persistence
 
         authority, store = active_authority(self), getattr(self, "session_store", None)
+        key_of = getattr(adapter, "_text_batch_key", None)  # a duck-typed adapter has no text batch
+        batch_key = key_of(event) if callable(key_of) else None
+
+        def text_batched() -> bool:  # typed text Matrix holds in its batch window (or is dispatching)
+            flush = getattr(adapter, "_pending_text_batch_tasks", {}).get(batch_key)
+            return batch_key in getattr(adapter, "_pending_text_batches", {}) or (flush is not None and not flush.done())
 
         def rows_pending() -> bool:
             session_id = store.peek_session_id(session_key) if authority is not None and store is not None else None
@@ -255,13 +290,13 @@ class GatewayExternalTurnMixin:
                 statuses=frozenset({"queued", "started"}),
             )
 
-        while True:
+        while not (event.metadata or {}).get("external_turn_cancelled"):  # stopped: the caller raises
             ensure_external_turn_available(self)
             ready, reason = await adapter.trusted_turn_readiness(event.source.chat_id)
             if not ready:  # torn down or disconnected meanwhile
                 raise ExternalTurnUnavailable(reason or "matrix_unavailable")
             # In-memory first: an earlier input is still in flight here or already a row read below.
-            if not (inputs_pending(adapter, session_key) or self._is_session_running(session_key)
+            if not (text_batched() or inputs_pending(adapter, session_key) or self._is_session_running(session_key)
                     or await asyncio.to_thread(rows_pending)):
                 return
             # ponytail: polled (up to 0.25 s extra latency); a runtime "conversation idle" signal would replace it

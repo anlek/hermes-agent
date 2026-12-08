@@ -892,7 +892,7 @@ class TrustedMatrixTurnIngress:
             except TimeoutError:
                 return _error(504, "turn_timeout", "Matrix turn timed out.")
             except ExternalTurnUnavailable as exc:
-                if exc.code == "request_in_progress":
+                if exc.code in {"request_in_progress", "turn_stopped"}:
                     status = 409
                 elif exc.code in {
                     "matrix_disconnected",

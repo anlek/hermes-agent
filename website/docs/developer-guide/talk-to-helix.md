@@ -36,6 +36,11 @@ The gateway owns this second step. A 404 here is independent of transcription.
 - A spoken request runs after everything that arrived earlier in its conversation
   (typed text still being admitted, queued or running) and waits outside the adapter
   until then. Other rooms never delay it. Text typed after it may still run first.
+  Typed text still in the Matrix adapter's text batch counts as arrived.
+- A `/stop` or `/new` in the conversation ends every spoken request submitted before it
+  that is not already being answered: it never runs, and its caller gets HTTP 409
+  `turn_stopped`. A request that times out (504) never starts afterwards, even when
+  its turn was still waiting for a context compression or for setup.
   Gateway model proxy mode is explicitly unsupported; it is rejected before
   posting the question. The normal HTTP reverse proxy is unaffected.
 

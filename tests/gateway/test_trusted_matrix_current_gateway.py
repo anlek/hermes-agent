@@ -764,3 +764,85 @@ async def test_spoken_request_waiting_behind_typed_turn_reacts_once(monkeypatch,
             await asyncio.gather(call, return_exceptions=True)
         await matrix.cancel_background_tasks()
         await asyncio.to_thread(runner.session_store.close_all_db_handles)
+
+
+@pytest.mark.asyncio
+async def test_spoken_request_timed_out_in_compression_hold_never_runs(monkeypatch):
+    """A spoken request whose HTTP timeout fires while its turn is held behind a context compression
+    (a real SQLite compression lock), before any agent exists, never runs once the lock is released."""
+    runner, matrix, executed, _ = await shared_runtime_gateway(monkeypatch)
+    call = None
+    try:
+        assert (await asyncio.wait_for(runner.process_external_turn("first", spoken("first")), 10)).answer
+        key = runner._session_key_for_source(typed(matrix, "-", 0).source)
+        session_id = runner.session_store.peek_session_id(key)
+        coordination = runner.persistence.coordination
+        assert coordination.try_acquire_compression_lock(session_id=session_id, holder="test-compressor")
+
+        def held():
+            state = runner._peek_session_state(key)
+            event = state.turn.event if state is not None else None
+            return event is not None and event.metadata.get("external_turn_request_id") == "second"
+
+        call = asyncio.create_task(runner.process_external_turn("second", spoken("second")))
+        await until(held, 10)
+        await asyncio.sleep(0.5)
+        assert executed == ["Andrew (spoken): first"]  # held, not running
+        call.cancel()  # what the HTTP route's timeout does
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        coordination.release_compression_lock(session_id=session_id, holder="test-compressor")
+        await until(lambda: not runner._is_session_running(key), 10)
+        await asyncio.sleep(0.3)
+        assert executed == ["Andrew (spoken): first"]
+    finally:
+        if call is not None:
+            await asyncio.gather(call, return_exceptions=True)
+        await matrix.cancel_background_tasks()
+        await asyncio.to_thread(runner.session_store.close_all_db_handles)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["/stop", "/new"])
+@pytest.mark.parametrize("scenario", ["drained", "late"])
+async def test_stop_or_new_ends_spoken_requests_submitted_before_it(monkeypatch, command, scenario):
+    """A spoken request waiting behind a typed turn (its question already in Matrix) never runs after
+    a /stop or /new: its HTTP caller gets a terminal ``turn_stopped`` error at once."""
+    runner, matrix, executed, hold = await shared_runtime_gateway(monkeypatch)
+    call, release = None, asyncio.Event()
+    try:
+        call, release = await spoken_behind_typed(runner, matrix, hold, scenario)
+        await asyncio.sleep(0.5)
+        assert not call.done()
+        await asyncio.wait_for(matrix.handle_message(typed(matrix, command, 9)), 10)
+        with pytest.raises(ExternalTurnUnavailable) as stopped:
+            await asyncio.wait_for(call, 3)
+        assert stopped.value.code == "turn_stopped"
+        release.set()
+        await asyncio.sleep(1.0)
+        assert "Andrew (spoken): question" not in executed
+    finally:
+        release.set()
+        if call is not None:
+            await asyncio.gather(call, return_exceptions=True)
+        await matrix.cancel_background_tasks()
+        await asyncio.to_thread(runner.session_store.close_all_db_handles)
+
+
+@pytest.mark.asyncio
+async def test_spoken_request_runs_after_typed_text_in_the_matrix_text_batch(monkeypatch):
+    """Typed text Matrix still holds in its text batch window arrived first and runs first."""
+    runner, matrix, executed, _ = await shared_runtime_gateway(monkeypatch)
+    assert matrix._text_batch_delay_seconds > 0
+    call = None
+    try:
+        matrix._enqueue_text_event(typed(matrix, "typed first", 1))  # what _handle_text_message does
+        call = asyncio.create_task(runner.process_external_turn("spoken", spoken("use that")))
+        assert (await asyncio.wait_for(call, 10)).answer == "answer to Andrew (spoken): use that"
+        await until(lambda: len(executed) == 2, 10)
+        assert executed == ["typed first", "Andrew (spoken): use that"]
+    finally:
+        if call is not None:
+            await asyncio.gather(call, return_exceptions=True)
+        await matrix.cancel_background_tasks()
+        await asyncio.to_thread(runner.session_store.close_all_db_handles)
