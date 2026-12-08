@@ -521,6 +521,19 @@ async def test_spoken_request_never_overtakes_earlier_typed_text(monkeypatch):
 
 
 
+async def until(condition, timeout=5.0):
+    async def poll():
+        while not condition():
+            await asyncio.sleep(0.01)
+    await asyncio.wait_for(poll(), timeout)
+
+
+def reactions_on(matrix, event_id):
+    return [call.args[2]["m.relates_to"]["key"]
+            for call in matrix._client.send_message_event.await_args_list
+            if call.args[2].get("m.relates_to", {}).get("event_id") == event_id]
+
+
 async def spoken_behind_typed(runner, matrix, hold, scenario):
     """Start a spoken request while a typed turn holds the model; returns (HTTP call, release).
 
@@ -668,5 +681,50 @@ async def test_slow_admission_in_another_room_never_delays_a_spoken_request(monk
         first_finish.set()
         admit_go.set()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await matrix.cancel_background_tasks()
+        await asyncio.to_thread(runner.session_store.close_all_db_handles)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["drained", "late"])
+async def test_adapter_teardown_settles_a_waiting_spoken_request(monkeypatch, scenario):
+    """Adapter teardown while a spoken request waits (retry backoff included) answers its HTTP
+    caller with a terminal error at once instead of at the request timeout."""
+    runner, matrix, executed, hold = await shared_runtime_gateway(monkeypatch)
+    call, release = None, asyncio.Event()
+    try:
+        call, release = await spoken_behind_typed(runner, matrix, hold, scenario)
+        await asyncio.sleep(1.5)
+        await runner._bounded_adapter_teardown(matrix, Platform.MATRIX)
+        with pytest.raises(ExternalTurnUnavailable) as discarded:
+            await asyncio.wait_for(call, 3)
+        assert discarded.value.code in {"matrix_disconnected", "turn_cancelled"}
+        assert "Andrew (spoken): question" not in executed
+    finally:
+        release.set()
+        if call is not None:
+            await asyncio.gather(call, return_exceptions=True)
+        await matrix.cancel_background_tasks()
+        await asyncio.to_thread(runner.session_store.close_all_db_handles)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["drained", "late"])
+async def test_spoken_request_waiting_behind_typed_turn_reacts_once(monkeypatch, scenario):
+    """A spoken request waiting behind a typed turn gets one 👀 and one ✅ on Matrix."""
+    runner, matrix, _, hold = await shared_runtime_gateway(monkeypatch)
+    call, release = None, asyncio.Event()
+    try:
+        call, release = await spoken_behind_typed(runner, matrix, hold, scenario)
+        await asyncio.sleep(2.5)
+        release.set()
+        assert (await asyncio.wait_for(call, 10)).answer == "answer to Andrew (spoken): question"
+        await until(lambda: "\u2705" in reactions_on(matrix, "$input"))
+        await asyncio.sleep(0.2)
+        assert reactions_on(matrix, "$input") == ["\U0001f440", "\u2705"]
+    finally:
+        release.set()
+        if call is not None:
+            await asyncio.gather(call, return_exceptions=True)
         await matrix.cancel_background_tasks()
         await asyncio.to_thread(runner.session_store.close_all_db_handles)

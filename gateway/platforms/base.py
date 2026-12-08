@@ -4416,7 +4416,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             handler = self._message_handler
             if handler is None:
                 raise RuntimeError("Message handler unavailable")
-            await self._run_processing_hook("on_processing_start", event)
+            if not getattr(event, "_requeued_after_start", False):  # a requeued spoken turn reacts once
+                await self._run_processing_hook("on_processing_start", event)
+            event._requeued_after_start = False
             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
             if cancelled():
                 return
@@ -4510,9 +4512,11 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             self._streaming_tts_completed_turns.discard(self._streaming_tts_turn_key(
                 session_key, getattr(interrupt_event, "_hermes_run_generation", None),
                 event=event) or "")
-            await self._run_processing_hook(
-                "on_processing_complete", event,
-                ProcessingOutcome.SUCCESS if processing_ok else ProcessingOutcome.FAILURE)
+            event._requeued_after_start = requeued  # its real run completes the reactions
+            if not requeued:
+                await self._run_processing_hook(
+                    "on_processing_complete", event,
+                    ProcessingOutcome.SUCCESS if processing_ok else ProcessingOutcome.FAILURE)
             # Force-flush an unfired debounce timer so this task hands off to a fresh drain task.
             # Clear the Event BEFORE the stop-typing await so concurrent inbound sees a live guard.
             await self._flush_text_debounce_now(session_key)
@@ -4670,6 +4674,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         with contextlib.suppress(Exception):  # flush pending messages to disk before clearing
             from gateway.shutdown_flush import flush_pending_to_file
             flush_pending_to_file(self._pending_messages, reason="adapter_shutdown")
+        for queued in self._pending_messages.values():  # a discarded spoken turn's HTTP caller stops waiting
+            if (queued.metadata or {}).get("external_turn_request_id") and self.gateway_runner is not None:
+                self.gateway_runner._resolve_external_turn(queued, error_code="matrix_disconnected")
         for state in self._text_debounce_store().values():
             state.cancel_timer()
         for bucket in (self._background_tasks, self._expected_cancelled_tasks, self._session_tasks,
