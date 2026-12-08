@@ -2839,7 +2839,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         await self.stop_typing(chat_id)
 
     @staticmethod
-    def _delivery_cancelled(metadata: Optional[Dict[str, Any]]) -> bool:
+    def _delivery_cancelled(metadata: Optional[dict[str, Any]]) -> bool:
         """Return whether an internal trusted delivery has been cancelled."""
 
         cancel_check = (metadata or {}).get("_external_turn_cancel_check")
