@@ -520,6 +520,42 @@ async def test_spoken_request_never_overtakes_earlier_typed_text(monkeypatch):
         await asyncio.to_thread(runner.session_store.close_all_db_handles)
 
 
+@pytest.mark.asyncio
+async def test_overlapping_spoken_requests_run_in_arrival_order(monkeypatch):
+    """The first request is paused while its trusted source is built (after its input is posted);
+    a second request arriving then must still run, and be posted, after it."""
+    runner, matrix, executed, _ = await shared_runtime_gateway(monkeypatch)
+    building, release = asyncio.Event(), asyncio.Event()
+    original = matrix.build_trusted_turn_source
+
+    async def slow_first(**kwargs):
+        if not building.is_set():
+            building.set()
+            await release.wait()
+        return await original(**kwargs)
+
+    monkeypatch.setattr(matrix, "build_trusted_turn_source", slow_first)
+    first = asyncio.create_task(runner.process_external_turn("first", spoken("first")))
+    tasks = [first]
+    try:
+        await asyncio.wait_for(building.wait(), 10)
+        second = asyncio.create_task(runner.process_external_turn("second", spoken("second")))
+        tasks.append(second)
+        await asyncio.sleep(0.3)
+        assert not second.done()
+        release.set()
+        assert (await asyncio.wait_for(first, 10)).answer == "answer to Andrew (spoken): first"
+        assert (await asyncio.wait_for(second, 10)).answer == "answer to Andrew (spoken): second"
+        assert executed == ["Andrew (spoken): first", "Andrew (spoken): second"]
+        posted = [call.args[2].get("body") for call in matrix._client.send_message_event.call_args_list]
+        spoken_inputs = [body for body in posted if body and body.startswith("Andrew (spoken):")]
+        assert spoken_inputs == ["Andrew (spoken): first", "Andrew (spoken): second"]
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await matrix.cancel_background_tasks()
+        await asyncio.to_thread(runner.session_store.close_all_db_handles)
+
 
 async def until(condition, timeout=5.0):
     async def poll():

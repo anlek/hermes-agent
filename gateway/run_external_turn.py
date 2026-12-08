@@ -126,41 +126,44 @@ class GatewayExternalTurnMixin:
         event.internal = True
         event.metadata["external_turn_request_id"] = request_id
         event.metadata["external_turn_force_non_streaming"] = True
+        order = self.__dict__.setdefault("_external_turn_order", {})
+        # Spoken requests keep arrival order per room. The lock is taken before the input is posted:
+        # the conversation's session key is only known after the awaits below.
+        room_order = order.setdefault(source.chat_id, asyncio.Lock())
         try:
-            ensure_external_turn_available(self)
-            input_result = await adapter.send(source.chat_id, spoken_text)
-            if not input_result.success or not input_result.message_id:
-                raise ExternalTurnUnavailable(
-                    "matrix_input_delivery_failed",
-                    "Matrix input delivery failed.",
+            async with room_order:
+                ensure_external_turn_available(self)
+                input_result = await adapter.send(source.chat_id, spoken_text)
+                if not input_result.success or not input_result.message_id:
+                    raise ExternalTurnUnavailable(
+                        "matrix_input_delivery_failed",
+                        "Matrix input delivery failed.",
+                    )
+                source = cast(
+                    SessionSource,
+                    await build_trusted_source(
+                        room_id=source.chat_id,
+                        sender=ANDREW_MATRIX_USER_ID,
+                        event_id=input_result.message_id,
+                        user_name="Andrew",
+                    ),
                 )
-            source = cast(
-                SessionSource,
-                await build_trusted_source(
-                    room_id=source.chat_id,
-                    sender=ANDREW_MATRIX_USER_ID,
-                    event_id=input_result.message_id,
-                    user_name="Andrew",
-                ),
-            )
-            if getattr(
-                source, "profile_route_rejected", False
-            ) or source.profile not in (None, "default"):
-                raise ExternalTurnUnavailable("profile_scope_mismatch")
-            source.profile = "default"
-            source.user_id = ANDREW_MATRIX_USER_ID
-            source.user_name = "Andrew"
-            setattr(source, "_external_turn_force_non_streaming", True)
-            if on_delta is not None:
-                # SessionSource serializes through an explicit allowlist, so this
-                # process-local callback cannot be forged or persisted.
-                setattr(source, "_external_turn_stream_delta_callback", on_delta)
-            event.source = source
-            event.message_id = input_result.message_id
-            source.message_id = input_result.message_id
-            session_key = _session_key(adapter, event)
-            order = self.__dict__.setdefault("_external_turn_order", {})
-            async with order.setdefault(session_key, asyncio.Lock()):  # spoken requests keep arrival order
+                if getattr(
+                    source, "profile_route_rejected", False
+                ) or source.profile not in (None, "default"):
+                    raise ExternalTurnUnavailable("profile_scope_mismatch")
+                source.profile = "default"
+                source.user_id = ANDREW_MATRIX_USER_ID
+                source.user_name = "Andrew"
+                setattr(source, "_external_turn_force_non_streaming", True)
+                if on_delta is not None:
+                    # SessionSource serializes through an explicit allowlist, so this
+                    # process-local callback cannot be forged or persisted.
+                    setattr(source, "_external_turn_stream_delta_callback", on_delta)
+                event.source = source
+                event.message_id = input_result.message_id
+                source.message_id = input_result.message_id
+                session_key = _session_key(adapter, event)
                 await self._wait_for_earlier_input(adapter, event, session_key)
                 await adapter.handle_message(event)
             if not getattr(event, "_gateway_accepted", False):
