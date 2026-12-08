@@ -256,10 +256,10 @@ def reset_hermes_home_key_cache() -> None:
     _HOME_KEY_CACHE.clear()
 
 
-#: Test-process signals, as in hermes_state_guard._running_under_pytest (not imported: this module stays
+#: Test-process signals, as in persistence.sqlite._state.guard._running_under_pytest (not imported: this module stays
 #: stdlib-only, the launcher and repair paths run it alone): pytest's variables and the conftest marker.
 _TEST_PROCESS_ENV = ("PYTEST_CURRENT_TEST", "PYTEST_VERSION", "HERMES_TEST_ISOLATION")
-#: This guard's escape hatch, and the live-DB guard's (hermes_state_guard._STATE_DB_GUARD_BYPASS_ENV):
+#: This guard's escape hatch, and the live-DB guard's (persistence.sqlite._state.guard._STATE_DB_GUARD_BYPASS_ENV):
 #: a test that needs the live database needs the live home too. Tests of the DB guard alone set the first.
 _LIVE_HOME_GUARD_BYPASS_ENVS = ("HERMES_LIVE_HOME_GUARD_BYPASS", "HERMES_STATE_DB_GUARD_BYPASS")
 _LIVE_HERMES_ROOTS: frozenset[str] | None = None
