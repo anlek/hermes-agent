@@ -328,3 +328,29 @@ async def test_unavailable_execution_blocks_new_and_queued_spoken_work(
         ]
     finally:
         await matrix.cancel_background_tasks()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_trusted_image_posts_no_caption_or_download_warning(monkeypatch):
+    """A trusted turn cancelled while its image downloads must not post the caption or warning."""
+    from utils import url_safety
+
+    monkeypatch.setattr(url_safety, "is_safe_url", lambda url: True)
+    _, matrix = make_gateway()
+    cancelled = False
+
+    async def cancel_then_fail(_url):
+        nonlocal cancelled
+        cancelled = True
+        raise OSError("download failed")
+
+    matrix._download_external_media_with_cap = cancel_then_fail
+    matrix.warning_notifications_enabled = lambda *a, **kw: True
+    result = await matrix.send_image(
+        HELIX_SUPPORT_ROOM_ID,
+        "https://example.org/image.png",
+        caption="probe caption",
+        metadata={"_external_turn_cancel_check": lambda: cancelled},
+    )
+    assert result.success is False
+    matrix._client.send_message_event.assert_not_awaited()

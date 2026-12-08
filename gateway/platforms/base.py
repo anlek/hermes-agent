@@ -2976,6 +2976,9 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         byte-identical). When hidden, preserve the media failure even if the independent
         caption itself was delivered.
         """
+        if callable(cancel_check := (metadata or {}).get("_external_turn_cancel_check")):
+            # A cancelled trusted turn posts neither the caption nor the warning (the send checks it).
+            shown_metadata = {**(shown_metadata or {}), "_external_turn_cancel_check": cancel_check}
         result = await self.emit_warning(chat_id, f"{caption}\n{notice}" if caption else notice,
                                          reply_to=reply_to, metadata=shown_metadata)
         if result is not None:
