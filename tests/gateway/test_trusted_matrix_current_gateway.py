@@ -23,9 +23,10 @@ from mautrix.client.state_store.memory import MemoryStateStore
 KEY = "dictation-test-ingress-key-32-bytes-long"
 
 
-def make_gateway():
-    runner = object.__new__(GatewayRunner)
-    runner.config = GatewayConfig()
+def make_gateway(runner=None):
+    if runner is None:
+        runner = object.__new__(GatewayRunner)
+        runner.config = GatewayConfig()
     matrix = MatrixAdapter(PlatformConfig(enabled=True, typing_indicator=False))
     matrix.gateway_runner = runner
     matrix._mark_connected()
@@ -407,3 +408,78 @@ async def test_busy_shared_runtime_trusted_turn_completes_its_http_caller():
         release.set()
         await asyncio.gather(first, return_exceptions=True)
         await matrix.cancel_background_tasks()
+
+
+async def shared_runtime_gateway(monkeypatch):
+    """Real runner, Matrix adapter and SQLite session authority, wired as production installs them."""
+    from gateway.session_authority import initialize_session_authority
+    from gateway.session_results import execution_result
+    from gateway.trusted_matrix_turn import ANDREW_MATRIX_USER_ID
+
+    monkeypatch.setenv("MATRIX_ALLOWED_USERS", ANDREW_MATRIX_USER_ID)
+    runner, matrix = make_gateway(GatewayRunner(GatewayConfig()))
+    await initialize_session_authority(runner, profile_id="default", instance_id="owner")
+    runner._wire_adapter_handlers(matrix, busy_text_mode="queue")
+    executed, gates = [], {}
+
+    async def turn(event, source, quick_key, run_generation):
+        executed.append(event.text)
+        if event.text in gates:
+            gates[event.text][0].set()
+            await gates[event.text][1].wait()
+        if (captured := execution_result.get()) is not None:
+            captured["result"] = {"final_response": "answer", "messages": []}
+        return "answer to " + event.text
+
+    monkeypatch.setattr(runner, "_handle_message_with_agent", turn)
+
+    def hold(text):
+        gates[text] = (asyncio.Event(), asyncio.Event())
+        return gates[text]
+
+    return runner, matrix, executed, hold
+
+
+def typed(matrix, text, n):
+    from gateway.platforms.base import MessageEvent
+    from gateway.trusted_matrix_turn import ANDREW_MATRIX_USER_ID
+
+    source = matrix.build_source(chat_id=HELIX_SUPPORT_ROOM_ID, chat_type="group",
+                                 user_id=ANDREW_MATRIX_USER_ID, user_name="Andrew")
+    return MessageEvent(text=text, source=source, message_id=f"$typed{n}")
+
+
+def spoken(text):
+    from gateway.platforms.base import MessageEvent
+    from gateway.session import SessionSource
+
+    return MessageEvent(text=text, source=SessionSource(
+        platform=Platform.MATRIX, chat_type="group", chat_id=HELIX_SUPPORT_ROOM_ID))
+
+
+@pytest.mark.asyncio
+async def test_spoken_turn_behind_a_runtime_drained_turn_completes_its_caller(monkeypatch):
+    """A typed turn drained from the shared runtime's FIFO runs outside the adapter's session
+    slot; a spoken request arriving meanwhile must answer its HTTP caller after Matrix delivery."""
+    runner, matrix, executed, hold = await shared_runtime_gateway(monkeypatch)
+    first_started, first_finish = hold("first")
+    queued_started, queued_finish = hold("queued")
+    try:
+        await matrix.handle_message(typed(matrix, "first", 1))
+        await asyncio.wait_for(first_started.wait(), 10)
+        await asyncio.wait_for(matrix.handle_message(typed(matrix, "queued", 2)), 10)
+        first_finish.set()
+        await asyncio.wait_for(queued_started.wait(), 10)  # drained by the runtime, not the slot
+        call = asyncio.create_task(runner.process_external_turn("spoken", spoken("question")))
+        await asyncio.sleep(0.5)
+        assert not call.done(), call.exception() if call.done() else None
+        queued_finish.set()
+        result = await asyncio.wait_for(call, 10)
+        assert result.answer == "answer to Andrew (spoken): question"
+        assert executed == ["first", "queued", "Andrew (spoken): question"]
+    finally:
+        first_finish.set()
+        queued_finish.set()
+        await matrix.cancel_background_tasks()
+        await asyncio.to_thread(runner.session_store.close_all_db_handles)
+

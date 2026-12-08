@@ -3939,6 +3939,14 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 owners.append(delivery_adapter)
         return owners
 
+    def _holds_queued_event(self, event: MessageEvent, session_key: str) -> bool:
+        """Whether *event* itself waits in a pending slot or the runner's FIFO overflow for ``session_key``."""
+        overflow_of = getattr(self.gateway_runner, "_overflow_queue", None)
+        overflow = overflow_of(session_key) if callable(overflow_of) else None
+        return (any(owner._pending_messages.get(session_key) is event
+                    for owner in self._pending_recovery_owners(event, session_key))
+                or any(queued is event for queued in overflow or ()))
+
     async def _handle_message_while_active(self, event: MessageEvent, session_key: str) -> None:
         """Route a message that arrived while ``session_key`` is busy: bypass
         commands / clarify replies dispatch inline, everything else is queued."""
@@ -4381,7 +4389,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         def cancelled():
             return bool(external_request_id and event.metadata.get("external_turn_cancelled"))
 
-        delivery_attempted = delivery_succeeded = False  # feeds the processing-complete hook
+        delivery_attempted = delivery_succeeded = requeued = False  # feeds the processing-complete hook
 
         def _record_delivery(result):
             nonlocal delivery_attempted, delivery_succeeded
@@ -4411,6 +4419,8 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                     external_error = exc.code
                     return
             response = await handler(event)
+            # Handed back to a queue (its session busy elsewhere): the run that takes it out answers its caller.
+            requeued = bool(external_request_id) and not response and self._holds_queued_event(event, session_key)
             generation = getattr(interrupt_event, "_hermes_run_generation", None)
             if cancelled():
                 return
@@ -4527,7 +4537,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         finally:
             await self._release_turn_marker(event)
             event._turn_marker_handoff = False  # a later run of this object clears its own marker
-            if external_request_id:
+            if external_request_id and not requeued:
                 self.gateway_runner._resolve_external_turn(event, error_code="turn_cancelled" if cancelled() else external_error)
             if active_events.get(session_key) is event:
                 active_events.pop(session_key, None)
