@@ -216,3 +216,16 @@ def discard_busy_burst(adapter, session_key):
         burst.timer.cancel()
         settle_busy_arrival(burst.head, discarded=True)
         burst.done.done() or burst.done.set_result(None)
+
+
+async def commit_earlier_inputs(adapter, session_key):
+    """A trusted Talk to Helix turn never joins the shared FIFO (it is internal), so before it takes
+    the adapter slot the route's held burst commits now, as for any other kind, and every earlier
+    input of the adapter lands first: it then runs only after them (``_external_turn_waits``)."""
+    if (burst := adapter.__dict__.get('_shared_bursts', {}).get(session_key)) is not None:
+        _flush(adapter, session_key, burst)
+    pending = set(adapter.__dict__.get('_uncommitted_inputs', ()))
+    if (tail := adapter.__dict__.get('_shared_burst_commits', {}).get(session_key)) is not None:
+        pending.add(tail)
+    if pending:
+        await asyncio.wait(pending)

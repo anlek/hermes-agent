@@ -230,6 +230,27 @@ class GatewayExternalTurnMixin:
                     tool_reason="trusted matrix turn timeout",
                 )
 
+    async def _external_turn_waits(self, event: MessageEvent, session_key: str) -> bool:
+        """A trusted turn never joins the shared FIFO, so it waits in the adapter slot while a row
+        committed before it is still queued or running in its conversation (arrival order)."""
+        if not (event.internal and (event.metadata or {}).get("external_turn_request_id")):
+            return False
+        from gateway.session_authorities import active_authority, admission_owner
+        from gateway.session_persistence import authority_persistence
+
+        authority = active_authority(self)
+        if authority is None:
+            return False
+
+        def earlier_rows() -> bool:
+            session_id = self.session_store.peek_session_id(session_key)
+            return bool(session_id) and authority_persistence(authority).admissions.has_pending(
+                session_ids=(session_id, admission_owner(authority, session_id)),
+                statuses=frozenset({"queued", "started"}),
+            )
+
+        return await asyncio.to_thread(earlier_rows)
+
     def _resolve_external_turn(
         self,
         event: MessageEvent,

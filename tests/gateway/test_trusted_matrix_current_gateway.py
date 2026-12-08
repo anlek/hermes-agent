@@ -483,3 +483,37 @@ async def test_spoken_turn_behind_a_runtime_drained_turn_completes_its_caller(mo
         await matrix.cancel_background_tasks()
         await asyncio.to_thread(runner.session_store.close_all_db_handles)
 
+
+@pytest.mark.asyncio
+async def test_spoken_request_never_overtakes_earlier_typed_text(monkeypatch):
+    """Queue mode, default debounce: typed text held in the busy burst, then a spoken request,
+    both while the first answer's Matrix send is in flight. They run in arrival order."""
+    runner, matrix, executed, _ = await shared_runtime_gateway(monkeypatch)
+    sending, release = asyncio.Event(), asyncio.Event()
+    original = matrix._client.send_message_event.side_effect
+
+    async def send(*args):
+        if args[2].get("body") == "answer to Andrew (spoken): first":
+            sending.set()
+            await release.wait()
+        return original(*args)
+
+    matrix._client.send_message_event.side_effect = send
+    first = asyncio.create_task(runner.process_external_turn("first", spoken("first")))
+    tasks = [first]
+    try:
+        await asyncio.wait_for(sending.wait(), 10)
+        tasks.append(asyncio.create_task(matrix.handle_message(typed(matrix, "typed", 1))))
+        await asyncio.sleep(0.05)  # inside the 350 ms burst window
+        second = asyncio.create_task(runner.process_external_turn("second", spoken("second")))
+        tasks.append(second)
+        await asyncio.sleep(0.05)
+        release.set()
+        assert (await asyncio.wait_for(second, 10)).answer == "answer to Andrew (spoken): second"
+        assert (await asyncio.wait_for(first, 10)).answer == "answer to Andrew (spoken): first"
+        assert executed == ["Andrew (spoken): first", "typed", "Andrew (spoken): second"]
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await matrix.cancel_background_tasks()
+        await asyncio.to_thread(runner.session_store.close_all_db_handles)
