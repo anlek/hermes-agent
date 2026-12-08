@@ -3952,14 +3952,20 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         commands / clarify replies dispatch inline, everything else is queued."""
         # The shared runtime's durable FIFO replaces the adapter's busy-message slot. A trusted turn
         # keeps the slot: only its drain (_process_message_in_task) resolves the HTTP caller's future.
-        # It still queues behind the route's earlier input (arrival order across both paths).
         trusted = event.internal and (event.metadata or {}).get("external_turn_request_id")
-        if self._shared_runtime_owns_input(event):
-            from gateway.session_ingress_burst import commit_earlier_inputs, dispatch_busy_burst
-            if not trusted:
+        if self._shared_runtime_owns_input(event) and not trusted:
+            from gateway.session_ingress_burst import dispatch_busy_burst
+            # Counted until it is held, committed or released behind an earlier commit: a spoken
+            # request waits for it (``_wait_for_earlier_input``).
+            arrivals = _lazy_attr(self, "_busy_arrivals", dict)
+            arrivals[session_key] = arrivals.get(session_key, 0) + 1
+            try:
                 await dispatch_busy_burst(self, event, session_key)  # main's photo/text burst merge
-                return
-            await commit_earlier_inputs(self, session_key)
+            finally:
+                arrivals[session_key] -= 1
+                if not arrivals[session_key]:
+                    del arrivals[session_key]
+            return
         # Bypass commands run inline (queued, /new would leak as user text and /approve, /deny deadlock on
         # Event.wait); never via _process_message_background, whose cleanup races the running task (#4926).
         src = event.source

@@ -621,10 +621,10 @@ async def dispatch_shared_busy(adapter, event, session_key, *, durable=False):
     if task.done():
         task.result()  # refused, consumed or answered inline before any durable acceptance
     elif not committed.done():
-        _hold_until_committed(adapter, committed, task)
+        _hold_until_committed(adapter, committed, task, session_key)
 
 
-def _hold_until_committed(adapter, committed, task):
+def _hold_until_committed(adapter, committed, task, session_key):
     """Released before its commit: the reader reads on, but this input is not durable yet. A serial
     reader's next command waits for its commit or its handler's end (``burst_gate``), so /restart never
     closes admission, and /new never cancels the chat's rows, before it lands."""
@@ -635,6 +635,6 @@ def _hold_until_committed(adapter, committed, task):
             settled.set_result(None)
     committed.add_done_callback(settle)
     task.add_done_callback(settle)
-    held = adapter.__dict__.setdefault('_uncommitted_inputs', set())
-    held.add(settled)
-    settled.add_done_callback(held.discard)
+    held = adapter.__dict__.setdefault('_uncommitted_inputs', {})  # future -> its route
+    held[settled] = session_key
+    settled.add_done_callback(lambda future: held.pop(future, None))

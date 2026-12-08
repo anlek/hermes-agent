@@ -410,7 +410,7 @@ async def test_busy_shared_runtime_trusted_turn_completes_its_http_caller():
         await matrix.cancel_background_tasks()
 
 
-async def shared_runtime_gateway(monkeypatch):
+async def shared_runtime_gateway(monkeypatch, mode="queue"):
     """Real runner, Matrix adapter and SQLite session authority, wired as production installs them."""
     from gateway.session_authority import initialize_session_authority
     from gateway.session_results import execution_result
@@ -419,7 +419,7 @@ async def shared_runtime_gateway(monkeypatch):
     monkeypatch.setenv("MATRIX_ALLOWED_USERS", ANDREW_MATRIX_USER_ID)
     runner, matrix = make_gateway(GatewayRunner(GatewayConfig()))
     await initialize_session_authority(runner, profile_id="default", instance_id="owner")
-    runner._wire_adapter_handlers(matrix, busy_text_mode="queue")
+    runner._wire_adapter_handlers(matrix, busy_text_mode=mode)
     executed, gates = [], {}
 
     async def turn(event, source, quick_key, run_generation):
@@ -440,11 +440,11 @@ async def shared_runtime_gateway(monkeypatch):
     return runner, matrix, executed, hold
 
 
-def typed(matrix, text, n):
+def typed(matrix, text, n, room=HELIX_SUPPORT_ROOM_ID):
     from gateway.platforms.base import MessageEvent
     from gateway.trusted_matrix_turn import ANDREW_MATRIX_USER_ID
 
-    source = matrix.build_source(chat_id=HELIX_SUPPORT_ROOM_ID, chat_type="group",
+    source = matrix.build_source(chat_id=room, chat_type="group",
                                  user_id=ANDREW_MATRIX_USER_ID, user_name="Andrew")
     return MessageEvent(text=text, source=source, message_id=f"$typed{n}")
 
@@ -514,6 +514,81 @@ async def test_spoken_request_never_overtakes_earlier_typed_text(monkeypatch):
         assert executed == ["Andrew (spoken): first", "typed", "Andrew (spoken): second"]
     finally:
         release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await matrix.cancel_background_tasks()
+        await asyncio.to_thread(runner.session_store.close_all_db_handles)
+
+
+
+def pause_native_admission(monkeypatch, runner, text):
+    """Hold the typed input *text* inside native admission, before its SQLite commit."""
+    authority = runner.session_authority
+    admit, admitting, go = authority._admit_native, asyncio.Event(), asyncio.Event()
+
+    async def paused(event, fence=None):
+        if event.text == text:
+            admitting.set()
+            await go.wait()
+        return await admit(event, fence)
+
+    monkeypatch.setattr(authority, "_admit_native", paused)
+    return admitting, go
+
+
+@pytest.mark.asyncio
+async def test_spoken_request_waits_for_typed_text_still_in_native_admission(monkeypatch):
+    """Interrupt mode: typed text that arrived first but is still inside native admission (not yet
+    committed to SQLite) runs before a later spoken request."""
+    runner, matrix, executed, hold = await shared_runtime_gateway(monkeypatch, mode="interrupt")
+    first_started, first_finish = hold("Andrew (spoken): first")
+    admitting, admit_go = pause_native_admission(monkeypatch, runner, "typed")
+    first = asyncio.create_task(runner.process_external_turn("first", spoken("first")))
+    tasks = [first]
+    try:
+        await asyncio.wait_for(first_started.wait(), 10)
+        tasks.append(asyncio.create_task(matrix.handle_message(typed(matrix, "typed", 1))))
+        await asyncio.wait_for(admitting.wait(), 10)
+        second = asyncio.create_task(runner.process_external_turn("second", spoken("second")))
+        tasks.append(second)
+        await asyncio.sleep(0.2)
+        first_finish.set()
+        assert (await asyncio.wait_for(first, 10)).answer == "answer to Andrew (spoken): first"
+        await asyncio.sleep(1.0)
+        admit_go.set()
+        assert (await asyncio.wait_for(second, 10)).answer == "answer to Andrew (spoken): second"
+        assert executed == ["Andrew (spoken): first", "typed", "Andrew (spoken): second"]
+    finally:
+        first_finish.set()
+        admit_go.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await matrix.cancel_background_tasks()
+        await asyncio.to_thread(runner.session_store.close_all_db_handles)
+
+
+@pytest.mark.asyncio
+async def test_slow_admission_in_another_room_never_delays_a_spoken_request(monkeypatch):
+    """Typed input of another Matrix room stuck before its commit must not hold up Talk to Helix."""
+    other = "!other-room:eightstory.com"
+    runner, matrix, executed, hold = await shared_runtime_gateway(monkeypatch, mode="interrupt")
+    first_started, first_finish = hold("Andrew (spoken): first")
+    admitting, admit_go = pause_native_admission(monkeypatch, runner, "other one")
+    first = asyncio.create_task(runner.process_external_turn("first", spoken("first")))
+    tasks = [first]
+    try:
+        await asyncio.wait_for(first_started.wait(), 10)
+        tasks.append(asyncio.create_task(matrix.handle_message(typed(matrix, "other one", 1, other))))
+        await asyncio.wait_for(admitting.wait(), 10)
+        # Accepted behind "other one" (its FIFO position is fixed) but not committed yet.
+        await asyncio.wait_for(matrix.handle_message(typed(matrix, "other two", 2, other)), 10)
+        second = asyncio.create_task(runner.process_external_turn("second", spoken("second")))
+        tasks.append(second)
+        await asyncio.sleep(0.1)
+        first_finish.set()
+        assert (await asyncio.wait_for(second, 5)).answer == "answer to Andrew (spoken): second"
+        assert "other one" not in executed
+    finally:
+        first_finish.set()
+        admit_go.set()
         await asyncio.gather(*tasks, return_exceptions=True)
         await matrix.cancel_background_tasks()
         await asyncio.to_thread(runner.session_store.close_all_db_handles)

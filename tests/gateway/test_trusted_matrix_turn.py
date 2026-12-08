@@ -17,6 +17,7 @@ from gateway.platforms.base import (
     SendResult,
 )
 from gateway.session import SessionSource, build_session_key
+from gateway.session_state import TurnState
 from gateway.trusted_matrix_turn import (
     ANDREW_MATRIX_USER_ID,
     HELIX_SUPPORT_ROOM_ID,
@@ -1505,7 +1506,7 @@ async def test_concurrent_trusted_turns_execute_sequentially_with_exact_event_id
     runner._external_turn_futures = {}
     queued_events = []
     state = SimpleNamespace(
-        conversation=SimpleNamespace(queued_events=queued_events)
+        turn=TurnState(), conversation=SimpleNamespace(queued_events=queued_events)
     )
     runner.__dict__["_peek_session_state"] = lambda _key: state
     runner.__dict__["_session_state"] = lambda _key: state

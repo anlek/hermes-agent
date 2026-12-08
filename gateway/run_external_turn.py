@@ -15,6 +15,15 @@ from gateway.trusted_matrix_turn import (
 )
 
 
+def _session_key(adapter: Any, event: MessageEvent) -> str:
+    extra = getattr(getattr(adapter, "config", None), "extra", None) or {}
+    return build_session_key(
+        event.source,
+        group_sessions_per_user=extra.get("group_sessions_per_user", True),
+        thread_sessions_per_user=extra.get("thread_sessions_per_user", False),
+    )
+
+
 class GatewayExternalTurnMixin:
     async def process_external_turn(
         self,
@@ -149,7 +158,11 @@ class GatewayExternalTurnMixin:
             event.source = source
             event.message_id = input_result.message_id
             source.message_id = input_result.message_id
-            await adapter.handle_message(event)
+            session_key = _session_key(adapter, event)
+            order = self.__dict__.setdefault("_external_turn_order", {})
+            async with order.setdefault(session_key, asyncio.Lock()):  # spoken requests keep arrival order
+                await self._wait_for_earlier_input(adapter, event, session_key)
+                await adapter.handle_message(event)
             if not getattr(event, "_gateway_accepted", False):
                 raise ExternalTurnUnavailable(
                     "gateway_rejected", "Gateway did not accept the Matrix turn."
@@ -180,15 +193,7 @@ class GatewayExternalTurnMixin:
         event.metadata["external_turn_cancelled"] = True
         if adapter is None:
             return
-        session_key = build_session_key(
-            event.source,
-            group_sessions_per_user=adapter.config.extra.get(
-                "group_sessions_per_user", True
-            ),
-            thread_sessions_per_user=adapter.config.extra.get(
-                "thread_sessions_per_user", False
-            ),
-        )
+        session_key = _session_key(adapter, event)
 
         def matches(candidate: Optional[MessageEvent]) -> bool:
             return bool(
@@ -230,26 +235,36 @@ class GatewayExternalTurnMixin:
                     tool_reason="trusted matrix turn timeout",
                 )
 
-    async def _external_turn_waits(self, event: MessageEvent, session_key: str) -> bool:
-        """A trusted turn never joins the shared FIFO, so it waits in the adapter slot while a row
-        committed before it is still queued or running in its conversation (arrival order)."""
-        if not (event.internal and (event.metadata or {}).get("external_turn_request_id")):
-            return False
+    async def _wait_for_earlier_input(self, adapter: Any, event: MessageEvent, session_key: str) -> None:
+        """A spoken request is no FIFO row, so before it enters the adapter it waits here until its
+        conversation holds nothing that arrived before it: no busy input still short of its commit,
+        no running turn, no queued or started row. Waiting outside the adapter sends no reactions and
+        leaves nothing queued that a timeout or teardown must find. Only this conversation counts.
+        Typed text sent after it may still run first (accepted)."""
         from gateway.session_authorities import active_authority, admission_owner
+        from gateway.session_ingress_burst import inputs_pending
         from gateway.session_persistence import authority_persistence
 
-        authority = active_authority(self)
-        if authority is None:
-            return False
+        authority, store = active_authority(self), getattr(self, "session_store", None)
 
-        def earlier_rows() -> bool:
-            session_id = self.session_store.peek_session_id(session_key)
+        def rows_pending() -> bool:
+            session_id = store.peek_session_id(session_key) if authority is not None and store is not None else None
             return bool(session_id) and authority_persistence(authority).admissions.has_pending(
                 session_ids=(session_id, admission_owner(authority, session_id)),
                 statuses=frozenset({"queued", "started"}),
             )
 
-        return await asyncio.to_thread(earlier_rows)
+        while True:
+            ensure_external_turn_available(self)
+            ready, reason = await adapter.trusted_turn_readiness(event.source.chat_id)
+            if not ready:  # torn down or disconnected meanwhile
+                raise ExternalTurnUnavailable(reason or "matrix_unavailable")
+            # In-memory first: an earlier input is still in flight here or already a row read below.
+            if not (inputs_pending(adapter, session_key) or self._is_session_running(session_key)
+                    or await asyncio.to_thread(rows_pending)):
+                return
+            # ponytail: polled (up to 0.25 s extra latency); a runtime "conversation idle" signal would replace it
+            await asyncio.sleep(0.25)
 
     def _resolve_external_turn(
         self,

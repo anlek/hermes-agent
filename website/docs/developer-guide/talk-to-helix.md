@@ -33,6 +33,9 @@ The gateway owns this second step. A 404 here is independent of transcription.
   A server timeout cancels only that turn and suppresses remaining deliveries.
 - The route is not exposed under `/p/<profile>/...`.
 - Spoken requests honor `hermes pause`, including already-queued turns.
+- A spoken request runs after everything that arrived earlier in its conversation
+  (typed text still being admitted, queued or running) and waits outside the adapter
+  until then. Other rooms never delay it. Text typed after it may still run first.
   Gateway model proxy mode is explicitly unsupported; it is rejected before
   posting the question. The normal HTTP reverse proxy is unaffected.
 
