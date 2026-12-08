@@ -108,8 +108,9 @@ Since 2026-09-26 the Studio checkout's `origin` is the fork
   `~/code/helix/hermes-fork-sync`, run `git fetch origin main && git fetch upstream main`,
   `git checkout -B fork-sync origin/main`, then `git merge --no-ff upstream/main`.
   Resolve and `git add` each conflict; for `uv.lock`, take upstream's copy and relock with
-  upstream CI's pinned uv (`uvx uv@<version from .github/workflows/tests.yml> lock`;
-  newer uv can fail the android split). Run the script's Talk to Helix tests, commit
+  upstream's pinned uv (`uvx uv@<version of "uv" in pm/lock.json> lock`; the
+  tests.yml pin is older and rewrites the whole lock, newer uv can fail the android
+  split). Run the script's Talk to Helix tests in a disposable HOME and HERMES_HOME, commit
   (with `LEFTHOOK=0` if upstream's lint hooks can't run on the Studio; lint the changed
   files yourself), and `git push origin fork-sync:main`. The nightly job leaves
   `fork-sync` alone while it holds a merge, edits or unpushed commits, so the push is
