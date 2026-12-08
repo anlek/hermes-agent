@@ -703,7 +703,7 @@ async def test_local_kokoro_wav_uses_approved_config_and_exact_answer(
         Path(output_path).write_bytes(_wav_bytes())
         return output_path
 
-    monkeypatch.setattr("tools.tts_command_provider._generate_command_tts", synth)
+    monkeypatch.setattr("speech.command_provider._generate_command_tts", synth)
     answer = "Exact Matrix answer — punctuation stays here."
     wav_data = await synthesize_local_kokoro_wav(answer)
 

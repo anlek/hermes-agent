@@ -126,7 +126,7 @@ class _DurableRequestJournal:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self._path, timeout=5.0)
         try:
-            from hermes_state_wal import apply_wal_with_fallback
+            from sqlite_support import apply_wal_with_fallback
 
             apply_wal_with_fallback(
                 connection, db_label="trusted_matrix_turn_ingress.db"
@@ -552,7 +552,7 @@ async def synthesize_local_kokoro_wav(text: str) -> bytes:
     cancel_event = threading.Event()
     worker: Optional[asyncio.Task] = None
     try:
-        from tools.tts_command_provider import _generate_command_tts
+        from speech.command_provider import _generate_command_tts
 
         worker = asyncio.create_task(
             asyncio.to_thread(
