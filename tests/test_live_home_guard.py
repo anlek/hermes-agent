@@ -45,3 +45,15 @@ def test_bypass_lets_a_deliberate_test_through(live_root, monkeypatch, bypass):
     monkeypatch.delenv("HERMES_HOME", raising=False)
     monkeypatch.setenv(bypass, "1")
     assert get_hermes_home() == live_root
+
+
+@pytest.mark.platforms("linux", "macos")
+@pytest.mark.parametrize("override", ["", "profiles/forge"])
+def test_live_home_selected_by_context_override_is_refused(live_root, monkeypatch, tmp_path, override):
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "sandbox"))
+    token = hermes_constants.set_hermes_home_override(live_root / override)
+    try:
+        with pytest.raises(RuntimeError, match="live Hermes home"):
+            get_hermes_home()
+    finally:
+        hermes_constants.reset_hermes_home_override(token)

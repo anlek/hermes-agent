@@ -211,7 +211,8 @@ def get_hermes_home() -> Path:
     """Hermes home: context-local override → ``HERMES_HOME`` env var → platform default."""
     override = get_hermes_home_override()
     if override:
-        return Path(override)  # Bound profile directories are literal; expand at the input boundary.
+        # Bound profile directories are literal; expand at the input boundary. Same test guard as HERMES_HOME.
+        return _refuse_live_home_in_tests(Path(override))
     if not os.environ.get("HERMES_HOME", "").strip():
         _warn_profile_fallback_once()
     return get_process_hermes_home()
