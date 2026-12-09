@@ -829,6 +829,77 @@ async def test_stop_or_new_ends_spoken_requests_submitted_before_it(monkeypatch,
         await asyncio.to_thread(runner.session_store.close_all_db_handles)
 
 
+def pause_first_preflight(monkeypatch, matrix):
+    """Hold the first spoken request in its preflight room lookup (before it knows its conversation)."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = matrix.build_trusted_turn_preflight_source
+
+    async def paused(**kwargs):
+        if not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await original(**kwargs)
+
+    monkeypatch.setattr(matrix, "build_trusted_turn_preflight_source", paused)
+    return entered, release
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["/stop", "/new"])
+async def test_stop_or_new_ends_a_spoken_request_still_in_preflight(monkeypatch, command):
+    """Busy conversation: a /stop or /new that lands while a spoken request is still resolving its
+    room ends it."""
+    runner, matrix, executed, hold = await shared_runtime_gateway(monkeypatch)
+    typed_started, typed_finish = hold("first")
+    entered, release = pause_first_preflight(monkeypatch, matrix)
+    call = None
+    try:
+        await matrix.handle_message(typed(matrix, "first", 1))
+        await asyncio.wait_for(typed_started.wait(), 10)
+        call = asyncio.create_task(runner.process_external_turn("spoken", spoken("question")))
+        await asyncio.wait_for(entered.wait(), 10)
+        await asyncio.wait_for(matrix.handle_message(typed(matrix, command, 9)), 10)
+        await until(lambda: runner.__dict__.get("_external_turn_stop_seq", 0) > 0, 10)  # command ran
+        release.set()
+        with pytest.raises(ExternalTurnUnavailable) as stopped:
+            await asyncio.wait_for(call, 10)
+        assert stopped.value.code == "turn_stopped"
+        typed_finish.set()
+        await asyncio.sleep(0.5)
+        assert "Andrew (spoken): question" not in executed
+    finally:
+        release.set()
+        typed_finish.set()
+        if call is not None:
+            await asyncio.gather(call, return_exceptions=True)
+        await matrix.cancel_background_tasks()
+        await asyncio.to_thread(runner.session_store.close_all_db_handles)
+
+
+@pytest.mark.asyncio
+async def test_spoken_requests_keep_arrival_order_through_preflight(monkeypatch):
+    """The first request paused in its preflight room lookup still runs before a later one."""
+    runner, matrix, executed, _ = await shared_runtime_gateway(monkeypatch)
+    entered, release = pause_first_preflight(monkeypatch, matrix)
+    first = asyncio.create_task(runner.process_external_turn("first", spoken("first")))
+    tasks = [first]
+    try:
+        await asyncio.wait_for(entered.wait(), 10)
+        second = asyncio.create_task(runner.process_external_turn("second", spoken("second")))
+        tasks.append(second)
+        await asyncio.sleep(0.3)
+        assert not second.done()
+        release.set()
+        assert (await asyncio.wait_for(first, 10)).answer == "answer to Andrew (spoken): first"
+        assert (await asyncio.wait_for(second, 10)).answer == "answer to Andrew (spoken): second"
+        assert executed == ["Andrew (spoken): first", "Andrew (spoken): second"]
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await matrix.cancel_background_tasks()
+        await asyncio.to_thread(runner.session_store.close_all_db_handles)
+
+
 @pytest.mark.asyncio
 async def test_spoken_request_runs_after_typed_text_in_the_matrix_text_batch(monkeypatch):
     """Typed text Matrix still holds in its text batch window arrived first and runs first."""
