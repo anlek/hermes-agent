@@ -67,5 +67,7 @@ if ! scripts/run_tests.sh -j 4 $TESTS > "$SYNC_WORKTREE/.fork-sync-tests.log" 2>
   fail "Talk to Helix tests failed after merging upstream; see $SYNC_WORKTREE/.fork-sync-tests.log (branch fork-sync kept for repair)"
 fi
 
-git push --quiet "$FORK_REMOTE" fork-sync:main || fail "push to $FORK_REMOTE main failed"
+# The pre-push hook refuses outside the Hermes dev environment (upstream, 2026-12), and this
+# script runs from launchd: push through the runner that provides it, as run_tests.sh does.
+scripts/run-in-hermes-env git push --quiet "$FORK_REMOTE" fork-sync:main || fail "push to $FORK_REMOTE main failed"
 status OK "merged upstream $(git rev-parse --short "$UPSTREAM_REMOTE/main") into fork main $(git rev-parse --short HEAD); run 'hermes update' to deploy"
