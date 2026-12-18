@@ -175,11 +175,11 @@ class GatewayExternalTurnMixin:
                 source.profile = "default"
                 source.user_id = ANDREW_MATRIX_USER_ID
                 source.user_name = "Andrew"
-                setattr(source, "_external_turn_force_non_streaming", True)
+                source._external_turn_force_non_streaming = True
                 if on_delta is not None:
                     # SessionSource serializes through an explicit allowlist, so this
                     # process-local callback cannot be forged or persisted.
-                    setattr(source, "_external_turn_stream_delta_callback", on_delta)
+                    source._external_turn_stream_delta_callback = on_delta
                 event.source = source
                 event.message_id = input_result.message_id
                 source.message_id = input_result.message_id
@@ -203,7 +203,7 @@ class GatewayExternalTurnMixin:
                             asyncio.shield(future),
                             timeout=5.0,
                         )
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         pass
                 await self._cancel_external_turn_work(event)
                 raise

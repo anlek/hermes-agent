@@ -1712,7 +1712,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
         assert web is not None
         loop = asyncio.get_running_loop()
-        queue: "asyncio.Queue[tuple[str, Any]]" = asyncio.Queue()
+        queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         consumer_attached = True
 
         def enqueue_stream_event(event_name: str, data: str) -> None:
@@ -1792,7 +1792,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                             self._trusted_matrix_turn_ingress.stream_keepalive_seconds
                         ),
                     )
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     await response.write(b": keepalive\n\n")
                     continue
 
