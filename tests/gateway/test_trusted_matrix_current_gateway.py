@@ -610,11 +610,11 @@ def pause_native_admission(monkeypatch, runner, text):
     authority = runner.session_authority
     admit, admitting, go = authority._admit_native, asyncio.Event(), asyncio.Event()
 
-    async def paused(event, fence=None):
+    async def paused(event, fence=None, after_prepare=None):
         if event.text == text:
             admitting.set()
             await go.wait()
-        return await admit(event, fence)
+        return await admit(event, fence, after_prepare)
 
     monkeypatch.setattr(authority, "_admit_native", paused)
     return admitting, go

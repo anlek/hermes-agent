@@ -2874,3 +2874,29 @@ async def test_turn_error_notice_skipped_only_for_cancelled_trusted_turn(cancell
         metadata={"external_turn_request_id": "r1", "external_turn_cancelled": cancelled})
     await BasePlatformAdapter._notify_turn_error(_Adapter(), event, RuntimeError("boom"))
     assert len(sent) == (0 if cancelled else 1)
+
+
+@pytest.mark.asyncio
+async def test_spoken_request_waits_for_another_senders_typed_batch():
+    """Batch keys carry the sender (``:from:``), so a spoken request must wait for any sender's
+    typed text still batched in its conversation, and only its own conversation."""
+    from gateway.run_external_turn import GatewayExternalTurnMixin
+
+    room = "agent:main:matrix:group:!room:example.org"
+    runner = GatewayExternalTurnMixin.__new__(GatewayExternalTurnMixin)
+    runner.session_authority = None
+    runner._is_session_running = lambda key: False
+    adapter = SimpleNamespace(
+        _event_session_key=lambda event: room,
+        _pending_text_batches={f"{room}:from:@other:example.org": object(),
+                               "agent:main:matrix:group:!elsewhere:example.org": object()},
+        _pending_text_batch_tasks={},
+        trusted_turn_readiness=AsyncMock(return_value=(True, None)),
+    )
+    event = SimpleNamespace(metadata={}, source=SimpleNamespace(chat_id="!room:example.org"))
+
+    waiting = asyncio.create_task(runner._wait_for_earlier_input(adapter, event, room))
+    await asyncio.sleep(0.6)
+    assert not waiting.done()  # another sender's batch in this room holds it back
+    del adapter._pending_text_batches[f"{room}:from:@other:example.org"]
+    await asyncio.wait_for(waiting, 2)  # the other room's batch does not

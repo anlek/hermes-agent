@@ -293,12 +293,19 @@ class GatewayExternalTurnMixin:
         from gateway.session_persistence import authority_persistence
 
         authority, store = active_authority(self), getattr(self, "session_store", None)
-        key_of = getattr(adapter, "_text_batch_key", None)  # a duck-typed adapter has no text batch
-        batch_key = key_of(event) if callable(key_of) else None
+        key_of = getattr(adapter, "_event_session_key", None)  # a duck-typed adapter has no text batch
+        conversation = key_of(event) if callable(key_of) else None
+
+        def ours(key: Any) -> bool:  # batch keys add a ``:thread:`` and a ``:from:<sender>`` suffix,
+            # and a sender overflow slot is a ``(key, sender)`` tuple: every sender's batch counts
+            base = key[0] if isinstance(key, tuple) else key
+            return isinstance(base, str) and (base == conversation or base.startswith((f"{conversation}:thread:", f"{conversation}:from:")))
 
         def text_batched() -> bool:  # typed text Matrix holds in its batch window (or is dispatching)
-            flush = getattr(adapter, "_pending_text_batch_tasks", {}).get(batch_key)
-            return batch_key in getattr(adapter, "_pending_text_batches", {}) or (flush is not None and not flush.done())
+            if conversation is None:
+                return False
+            flushing = (k for k, task in getattr(adapter, "_pending_text_batch_tasks", {}).items() if not task.done())
+            return any(map(ours, getattr(adapter, "_pending_text_batches", {}))) or any(map(ours, flushing))
 
         def rows_pending() -> bool:
             session_id = store.peek_session_id(session_key) if authority is not None and store is not None else None
