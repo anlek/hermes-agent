@@ -32,6 +32,29 @@ tests/tools/test_tts_command_providers.py"
 status() { printf '%s %s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$1" "$2" > "$STATUS_FILE"; echo "$LOG_TAG: $1 $2" >&2; }
 fail() { status FAILED "$1"; echo "hermes fork sync FAILED: $1"; exit 1; }
 
+# The fork lets the Matrix extras install on macOS, by editing the platform marker on the very lines that
+# carry upstream's version pins, so every bump of those pins conflicts (2026-12-19). Replay that edit on
+# upstream's side, merge again, and rebuild uv.lock from upstream's. Sets $why when it can't.
+MACOS_MARKERS="/^matrix(-e2ee)? = \\[/,/^\\]/{/python-olm/!s/sys_platform == 'linux'/sys_platform != 'win32'/;}"
+locked() { awk '/^name = /{n=$3} /^version = "/{if (n != "\"python-olm\"") print n, $3}' | sort; }
+resolve_packaging() {
+  tmp=$(mktemp -d)
+  git show "$(git merge-base HEAD MERGE_HEAD):pyproject.toml" | sed -E "$MACOS_MARKERS" > "$tmp/base"
+  git show MERGE_HEAD:pyproject.toml | sed -E "$MACOS_MARKERS" > "$tmp/upstream"
+  git show HEAD:pyproject.toml > pyproject.toml
+  git merge-file pyproject.toml "$tmp/base" "$tmp/upstream" 2>/dev/null || { why="pyproject.toml still conflicts"; return 1; }
+  git show MERGE_HEAD:uv.lock > uv.lock
+  # Hermes' own uv: another version writes the lock in another format
+  uv=$(ls -d "$HOME"/.hermes/tools/uv-*/uv 2>/dev/null | sort -V | tail -1)
+  "${uv:-uv}" lock --quiet || { why="uv lock failed"; return 1; }
+  git show MERGE_HEAD:uv.lock | locked > "$tmp/want"
+  locked < uv.lock | cmp -s - "$tmp/want" || { why="uv.lock has other package versions than upstream"; return 1; }
+  git add pyproject.toml uv.lock
+  LEFTHOOK=0 git -c user.name="fork-sync" -c user.email="helix@eightstory.com" commit --quiet \
+    -m "Merge upstream main $(git rev-parse --short MERGE_HEAD) into fork (Talk to Helix kept)" || { why="commit failed"; return 1; }
+}
+why=
+
 cd "$LIVE_CHECKOUT"
 git remote get-url "$UPSTREAM_REMOTE" >/dev/null 2>&1 || git remote add "$UPSTREAM_REMOTE" "$UPSTREAM_URL"
 git fetch --quiet "$FORK_REMOTE" main || fail "fetch $FORK_REMOTE failed"
@@ -53,8 +76,14 @@ if ! git -c user.name="fork-sync" -c user.email="helix@eightstory.com" \
      merge --no-edit --no-ff "$UPSTREAM_REMOTE/main" \
      -m "Merge upstream main $(git rev-parse --short "$UPSTREAM_REMOTE/main") into fork (Talk to Helix kept)"; then
   conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
-  git merge --abort || true
-  fail "merge conflict with upstream in: $conflicts -- resolve by hand on branch fork-sync, then push $FORK_REMOTE main"
+  case "$conflicts" in
+    "pyproject.toml uv.lock "|"pyproject.toml "|"uv.lock ") resolve_packaging || conflicts="$conflicts(automatic packaging merge failed: $why)" ;;
+    *) why=other ;;
+  esac
+  if [ -n "$why" ]; then
+    git merge --abort || true
+    fail "merge conflict with upstream in: $conflicts -- resolve by hand on branch fork-sync, then push $FORK_REMOTE main"
+  fi
 fi
 
 for f in gateway/trusted_matrix_turn.py scripts/check_talk_to_helix.sh; do
