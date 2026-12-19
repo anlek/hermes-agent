@@ -72,7 +72,7 @@ cd "$SYNC_WORKTREE"
 # Someone's work here would be deleted below, or tested without being pushed, so only start on a clean checkout.
 changes=$(git status --porcelain) || fail "git status failed in $SYNC_WORKTREE"
 if [ -n "$changes" ] || git rev-parse --quiet --verify MERGE_HEAD >/dev/null ||
-   [ "$(git rev-list --count "$FORK_REMOTE/main..HEAD")" != 0 ]; then
+   [ "$(git rev-list --count HEAD fork-sync --not "$FORK_REMOTE/main")" != 0 ]; then
   fail "$SYNC_WORKTREE has a merge, commits, edits or extra files in it; finish or remove them first"
 fi
 git checkout --quiet -B fork-sync "$FORK_REMOTE/main" || fail "checkout of $FORK_REMOTE/main failed"
