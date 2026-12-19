@@ -18,6 +18,7 @@ UPSTREAM_URL=${UPSTREAM_URL:-https://github.com/NousResearch/hermes-agent.git}
 LIVE_CHECKOUT=${LIVE_CHECKOUT:-/Users/hermesagent/code/helix/hermes-agent}
 SYNC_WORKTREE=${SYNC_WORKTREE:-/Users/hermesagent/code/helix/hermes-fork-sync}
 STATUS_FILE=${STATUS_FILE:-/Users/hermesagent/.hermes/logs/fork-sync.status}
+TEST_LOG=${STATUS_FILE%.status}-tests.log
 LOG_TAG="fork-sync $(date '+%Y-%m-%d %H:%M:%S')"
 
 # test_trusted_matrix_current_gateway.py is omitted: it needs mautrix, which macOS
@@ -37,7 +38,7 @@ fail() { status FAILED "$1"; echo "hermes fork sync FAILED: $1"; exit 1; }
 # upstream's side, merge again, and rebuild uv.lock from upstream's. Anything but version numbers changing
 # on those lines is left to a person. Sets $why when it can't; called with ||, so set -e is off in here.
 MACOS_MARKERS="/^matrix(-e2ee)? = \\[/,/^\\]/{/python-olm/!s/sys_platform == 'linux'/sys_platform != 'win32'/;}"
-fork_edit() { diff "$1" "$2" | sed -nE '/^[<>]/{s/==[0-9][0-9A-Za-z.]*/==N/g;p;}'; }
+fork_edit() { diff "$1" "$2" > "$tmp/diff"; [ $? = 1 ] && sed -nE '/^[<>]/{s/==[0-9][0-9A-Za-z.]*/==N/g;p;}' "$tmp/diff"; }
 locked() { awk '/^name = /{n=$3} /^version = "/{if (n != "\"python-olm\"") print n, $3}' "$1"; }
 resolve_packaging() {
   tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT && base=$(git merge-base HEAD MERGE_HEAD) &&
@@ -46,13 +47,13 @@ resolve_packaging() {
     git show HEAD:pyproject.toml > "$tmp/fork" && cp "$tmp/fork" pyproject.toml &&
     git show MERGE_HEAD:uv.lock > "$tmp/up.lock" && cp "$tmp/up.lock" uv.lock || { why="reading both sides failed"; return 1; }
   git merge-file pyproject.toml "$tmp/base.mac" "$tmp/up.mac" 2>/dev/null || { why="pyproject.toml still conflicts"; return 1; }
-  fork_edit "$tmp/base" "$tmp/fork" > "$tmp/edit"; fork_edit "$tmp/up" pyproject.toml > "$tmp/edit.new"
-  [ -s "$tmp/edit" ] && cmp -s "$tmp/edit" "$tmp/edit.new" || { why="more than version numbers changed next to the fork's edit"; return 1; }
+  fork_edit "$tmp/base" "$tmp/fork" > "$tmp/edit" && fork_edit "$tmp/up" pyproject.toml > "$tmp/edit.new" &&
+    [ -s "$tmp/edit" ] && cmp -s "$tmp/edit" "$tmp/edit.new" || { why="more than version numbers changed next to the fork's edit"; return 1; }
   # Hermes' own uv: another version writes the lock in another format
   uv=$(ls -d "$HOME"/.hermes/tools/uv-*/uv 2>/dev/null | sort -V | tail -1)
   "${uv:-uv}" lock --quiet || { why="uv lock failed"; return 1; }
-  locked "$tmp/up.lock" > "$tmp/want"; locked uv.lock > "$tmp/have"
-  [ -s "$tmp/want" ] && cmp -s "$tmp/want" "$tmp/have" || { why="uv.lock has other package versions than upstream"; return 1; }
+  locked "$tmp/up.lock" > "$tmp/want" && locked uv.lock > "$tmp/have" &&
+    [ -s "$tmp/want" ] && cmp -s "$tmp/want" "$tmp/have" || { why="uv.lock has other package versions than upstream"; return 1; }
   git add pyproject.toml uv.lock &&
     LEFTHOOK=0 git -c user.name="fork-sync" -c user.email="helix@eightstory.com" commit --quiet \
       -m "Merge upstream main $(git rev-parse --short MERGE_HEAD) into fork (Talk to Helix kept)" || { why="commit failed"; return 1; }
@@ -68,9 +69,12 @@ if [ ! -d "$SYNC_WORKTREE" ]; then
   git worktree add --quiet -B fork-sync "$SYNC_WORKTREE" "$FORK_REMOTE/main" || fail "worktree add failed"
 fi
 cd "$SYNC_WORKTREE"
-git merge --abort >/dev/null 2>&1 || true
-# edits here would be tested but not pushed, and the cleanup below would delete them
-[ -z "$(git status --porcelain --untracked-files=no)" ] || fail "$SYNC_WORKTREE has uncommitted edits"
+# Someone's work here would be deleted below, or tested without being pushed, so only start on a clean checkout.
+changes=$(git status --porcelain) || fail "git status failed in $SYNC_WORKTREE"
+if [ -n "$changes" ] || git rev-parse --quiet --verify MERGE_HEAD >/dev/null ||
+   [ "$(git rev-list --count "$FORK_REMOTE/main..HEAD")" != 0 ]; then
+  fail "$SYNC_WORKTREE has a merge, commits, edits or extra files in it; finish or remove them first"
+fi
 git checkout --quiet -B fork-sync "$FORK_REMOTE/main" || fail "checkout of $FORK_REMOTE/main failed"
 
 if git merge-base --is-ancestor "$UPSTREAM_REMOTE/main" HEAD; then
@@ -97,9 +101,9 @@ for f in gateway/trusted_matrix_turn.py scripts/check_talk_to_helix.sh; do
 done
 
 ulimit -n 10240 2>/dev/null || true   # macOS default 256 fds breaks the api_server tests
-if ! scripts/run_tests.sh -j 4 $TESTS > "$SYNC_WORKTREE/.fork-sync-tests.log" 2>&1; then
-  tail -20 "$SYNC_WORKTREE/.fork-sync-tests.log" || true
-  fail "Talk to Helix tests failed after merging upstream; see $SYNC_WORKTREE/.fork-sync-tests.log (branch fork-sync kept for repair)"
+if ! scripts/run_tests.sh -j 4 $TESTS > "$TEST_LOG" 2>&1; then
+  tail -20 "$TEST_LOG" || true
+  fail "Talk to Helix tests failed after merging upstream; see $TEST_LOG (branch fork-sync kept for repair)"
 fi
 
 # LEFTHOOK=0: upstream's pre-push hook checks a contributor's own small change. On a merge it
