@@ -34,24 +34,28 @@ fail() { status FAILED "$1"; echo "hermes fork sync FAILED: $1"; exit 1; }
 
 # The fork lets the Matrix extras install on macOS, by editing the platform marker on the very lines that
 # carry upstream's version pins, so every bump of those pins conflicts (2026-12-19). Replay that edit on
-# upstream's side, merge again, and rebuild uv.lock from upstream's. Sets $why when it can't.
+# upstream's side, merge again, and rebuild uv.lock from upstream's. Anything but version numbers changing
+# on those lines is left to a person. Sets $why when it can't; called with ||, so set -e is off in here.
 MACOS_MARKERS="/^matrix(-e2ee)? = \\[/,/^\\]/{/python-olm/!s/sys_platform == 'linux'/sys_platform != 'win32'/;}"
-locked() { awk '/^name = /{n=$3} /^version = "/{if (n != "\"python-olm\"") print n, $3}' | sort; }
+fork_edit() { diff "$1" "$2" | sed -nE '/^[<>]/{s/==[0-9][0-9A-Za-z.]*/==N/g;p;}'; }
+locked() { awk '/^name = /{n=$3} /^version = "/{if (n != "\"python-olm\"") print n, $3}' "$1"; }
 resolve_packaging() {
-  tmp=$(mktemp -d)
-  git show "$(git merge-base HEAD MERGE_HEAD):pyproject.toml" | sed -E "$MACOS_MARKERS" > "$tmp/base"
-  git show MERGE_HEAD:pyproject.toml | sed -E "$MACOS_MARKERS" > "$tmp/upstream"
-  git show HEAD:pyproject.toml > pyproject.toml
-  git merge-file pyproject.toml "$tmp/base" "$tmp/upstream" 2>/dev/null || { why="pyproject.toml still conflicts"; return 1; }
-  git show MERGE_HEAD:uv.lock > uv.lock
+  tmp=$(mktemp -d) && trap 'rm -rf "$tmp"' EXIT && base=$(git merge-base HEAD MERGE_HEAD) &&
+    git show "$base:pyproject.toml" > "$tmp/base" && sed -E "$MACOS_MARKERS" "$tmp/base" > "$tmp/base.mac" &&
+    git show MERGE_HEAD:pyproject.toml > "$tmp/up" && sed -E "$MACOS_MARKERS" "$tmp/up" > "$tmp/up.mac" &&
+    git show HEAD:pyproject.toml > "$tmp/fork" && cp "$tmp/fork" pyproject.toml &&
+    git show MERGE_HEAD:uv.lock > "$tmp/up.lock" && cp "$tmp/up.lock" uv.lock || { why="reading both sides failed"; return 1; }
+  git merge-file pyproject.toml "$tmp/base.mac" "$tmp/up.mac" 2>/dev/null || { why="pyproject.toml still conflicts"; return 1; }
+  fork_edit "$tmp/base" "$tmp/fork" > "$tmp/edit"; fork_edit "$tmp/up" pyproject.toml > "$tmp/edit.new"
+  [ -s "$tmp/edit" ] && cmp -s "$tmp/edit" "$tmp/edit.new" || { why="more than version numbers changed next to the fork's edit"; return 1; }
   # Hermes' own uv: another version writes the lock in another format
   uv=$(ls -d "$HOME"/.hermes/tools/uv-*/uv 2>/dev/null | sort -V | tail -1)
   "${uv:-uv}" lock --quiet || { why="uv lock failed"; return 1; }
-  git show MERGE_HEAD:uv.lock | locked > "$tmp/want"
-  locked < uv.lock | cmp -s - "$tmp/want" || { why="uv.lock has other package versions than upstream"; return 1; }
-  git add pyproject.toml uv.lock
-  LEFTHOOK=0 git -c user.name="fork-sync" -c user.email="helix@eightstory.com" commit --quiet \
-    -m "Merge upstream main $(git rev-parse --short MERGE_HEAD) into fork (Talk to Helix kept)" || { why="commit failed"; return 1; }
+  locked "$tmp/up.lock" > "$tmp/want"; locked uv.lock > "$tmp/have"
+  [ -s "$tmp/want" ] && cmp -s "$tmp/want" "$tmp/have" || { why="uv.lock has other package versions than upstream"; return 1; }
+  git add pyproject.toml uv.lock &&
+    LEFTHOOK=0 git -c user.name="fork-sync" -c user.email="helix@eightstory.com" commit --quiet \
+      -m "Merge upstream main $(git rev-parse --short MERGE_HEAD) into fork (Talk to Helix kept)" || { why="commit failed"; return 1; }
 }
 why=
 
@@ -65,7 +69,9 @@ if [ ! -d "$SYNC_WORKTREE" ]; then
 fi
 cd "$SYNC_WORKTREE"
 git merge --abort >/dev/null 2>&1 || true
-git checkout --quiet -B fork-sync "$FORK_REMOTE/main"
+# edits here would be tested but not pushed, and the cleanup below would delete them
+[ -z "$(git status --porcelain --untracked-files=no)" ] || fail "$SYNC_WORKTREE has uncommitted edits"
+git checkout --quiet -B fork-sync "$FORK_REMOTE/main" || fail "checkout of $FORK_REMOTE/main failed"
 
 if git merge-base --is-ancestor "$UPSTREAM_REMOTE/main" HEAD; then
   status OK "fork main already contains upstream main ($(git rev-parse --short "$UPSTREAM_REMOTE/main"))"
@@ -81,7 +87,7 @@ if ! git -c user.name="fork-sync" -c user.email="helix@eightstory.com" \
     *) why=other ;;
   esac
   if [ -n "$why" ]; then
-    git merge --abort || true
+    git reset --quiet --hard   # not merge --abort: it refuses when only one of the packaging files conflicted
     fail "merge conflict with upstream in: $conflicts -- resolve by hand on branch fork-sync, then push $FORK_REMOTE main"
   fi
 fi
