@@ -170,5 +170,13 @@ def test_one_client_at_a_time_on_a_store(tmp_path, monkeypatch):
         await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
         take_from_another_process().close()
 
-    with patch.dict("sys.modules", _make_fake_mautrix()):
+        opening = MagicMock(start=asyncio.Event().wait, stop=AsyncMock())
+        monkeypatch.setattr(mautrix["mautrix.util.async_db"].Database, "create", lambda *_a, **_k: opening)
+        with pytest.raises(TimeoutError):  # the runner's connect deadline, while the store opens
+            await asyncio.wait_for(open_store(first), timeout=0.05)
+        await first.disconnect()
+        opening.stop.assert_awaited_once()
+
+    mautrix = _make_fake_mautrix()
+    with patch.dict("sys.modules", mautrix):
         asyncio.run(scenario())

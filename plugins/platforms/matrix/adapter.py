@@ -1049,8 +1049,8 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                 (self._store_dir / "crypto_store.pickle").unlink()
             crypto_db = Database.create(
                 f"sqlite:///{self._crypto_db_path}", upgrade_table=PgCryptoStore.upgrade_table)
+            self._crypto_db = crypto_db  # before start(): a connect cancelled in it still has a store to close
             await crypto_db.start()
-            self._crypto_db = crypto_db
             _acct_id = self._user_id or "hermes"
             # Key on the RESOLVED client.device_id (token's real device), not the configured
             # one, or the Olm account is stored under a key that can never be looked up.
