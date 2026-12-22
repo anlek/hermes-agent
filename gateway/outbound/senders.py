@@ -1,6 +1,7 @@
 """Standalone per-platform senders and error helpers for send_message."""
 
 from pm import install_hint
+import asyncio
 import contextlib
 import inspect
 import logging
@@ -231,6 +232,10 @@ async def _send_matrix_via_adapter(pconfig, chat_id, message, media_files=None, 
     if live_adapter is not None:
         # Owned by the gateway — must NOT be disconnected (return before the ephemeral ``finally``).
         return await _matrix_send_core(live_adapter, chat_id, message, media_files, metadata)
+    from gateway.matrix_send_relay import relay_matrix_send
+    relayed = await asyncio.to_thread(relay_matrix_send, chat_id, message, media_files, thread_id)
+    if relayed is not None:
+        return relayed
     try:
         from plugins.platforms.matrix.adapter import MatrixAdapter
     except ImportError:
