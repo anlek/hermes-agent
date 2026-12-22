@@ -1,5 +1,5 @@
 """POSIX control workers, separated along the hosted producer's callback dependency, with cron fires
-on their own pool."""
+and Matrix sends on their own pools."""
 from __future__ import annotations
 
 import asyncio
@@ -19,6 +19,7 @@ class ControlRequestDispatcher:
             # never hold the workers identify/session-ticket answer on.
             'cron-fire': ThreadPoolExecutor(thread_name_prefix='gateway-cron-fire'),
             'cron-run-now': ThreadPoolExecutor(thread_name_prefix='gateway-cron-run-now'),
+            'matrix-send': ThreadPoolExecutor(thread_name_prefix='gateway-matrix-send'),  # waits on the homeserver
         }
 
     async def dispatch(

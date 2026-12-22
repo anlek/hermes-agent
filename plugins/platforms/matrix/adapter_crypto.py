@@ -1,12 +1,40 @@
-"""Matrix E2EE crypto state-store shim handed to mautrix's OlmMachine."""
+"""Matrix E2EE crypto store: the one-client lock, and the state-store shim handed to mautrix's OlmMachine."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from contextlib import suppress
-from typing import Any
+from pathlib import Path
+from typing import IO, Any
 
 logger = logging.getLogger(__name__)
+
+# A one-off sender holds a store for seconds; the gateway's own connect deadline is 30 s.
+_STORE_WAIT_SECONDS = 10.0
+
+
+def _try_lock(path: Path) -> IO | None:
+    from gateway.status import _try_acquire_file_lock
+    handle = open(path, "a+", encoding="utf-8")
+    if _try_acquire_file_lock(handle):
+        return handle
+    handle.close()
+    return None
+
+
+async def lock_crypto_store(db_path: Path) -> IO | None:
+    """The lock that makes the caller the only client on ``db_path`` until it closes it; None when
+    another client, in this process or any other, keeps the store.
+
+    mautrix never re-reads the Olm ratchets it caches, so sends by a second client leave the first
+    one's next room key unreadable (#102181). The lock is the kernel's: it ends with its holder, and
+    it sits beside the store, so a different ``HOME`` cannot miss it."""
+    path, deadline = db_path.with_name(f"{db_path.name}.owner.lock"), time.monotonic() + _STORE_WAIT_SECONDS
+    while (lock := _try_lock(path)) is None and time.monotonic() < deadline:
+        await asyncio.sleep(0.2)
+    return lock
 
 
 class _CryptoStateStore:

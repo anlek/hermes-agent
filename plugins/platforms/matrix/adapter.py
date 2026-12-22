@@ -39,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from dataclasses import dataclass, field
 
@@ -79,6 +80,7 @@ from gateway.platforms.base import (
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import ThreadParticipationTracker, authorization_ready, hash_for_log
 from plugins.platforms.matrix.media_download import MatrixMediaTooLarge, download_mxc_capped, read_body_capped
+from plugins.platforms.matrix.adapter_crypto import lock_crypto_store
 from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitize_matrix_markdown, _sanitize_matrix_html
 from plugins.platforms.matrix.mention_policy import MatrixMentionPolicy
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
@@ -668,6 +670,8 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
         self._device_id_unverified: bool = False
         self._client: Any = None  # mautrix.client.Client
         self._crypto_db: Any = None  # mautrix.util.async_db.Database
+        self._crypto_db_start: Optional[asyncio.Future] = None
+        self._crypto_store_lock: Any = None  # held from E2EE setup to disconnect()
         self._store_dir: Optional[Path] = None  # pinned per profile in connect()
         self._sync_task: Optional[asyncio.Task] = None
         self._invite_join_tasks: dict[str, asyncio.Task] = {}
@@ -1036,13 +1040,18 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                 raise RuntimeError("Matrix E2EE store directory is not configured")
             mkdir_under_hermes_home(self._store_dir)
             phase = "create"
+            self._crypto_store_lock = await lock_crypto_store(self._crypto_db_path)
+            if self._crypto_store_lock is None:
+                logger.error("Matrix: another client is using the key store %s; not connecting beside it",
+                             self._crypto_db_path)
+                return await self._abort_connect(api)
             if (self._store_dir / "crypto_store.pickle").exists():  # pre-SQLite era
                 logger.info("Matrix: removing legacy crypto_store.pickle (migrated to SQLite)")
                 (self._store_dir / "crypto_store.pickle").unlink()
             crypto_db = Database.create(
                 f"sqlite:///{self._crypto_db_path}", upgrade_table=PgCryptoStore.upgrade_table)
-            await crypto_db.start()
-            self._crypto_db = crypto_db
+            self._crypto_db, self._crypto_db_start = crypto_db, asyncio.ensure_future(crypto_db.start())
+            await asyncio.shield(self._crypto_db_start)  # a connect cancelled here leaves it to disconnect()
             _acct_id = self._user_id or "hermes"
             # Key on the RESOLVED client.device_id (token's real device), not the configured
             # one, or the Olm account is stored under a key that can never be looked up.
@@ -1201,14 +1210,35 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
         return True
 
     async def disconnect(self) -> None:
+        try:
+            await self._close_client()
+        finally:  # the runner cancels a slow teardown; the store still closes, and only then admits a successor
+            self._client = None
+            await asyncio.shield(self._close_crypto_store())
+        logger.info("Matrix: disconnected")
+
+    async def _close_crypto_store(self) -> None:
+        db, lock = getattr(self, "_crypto_db", None), getattr(self, "_crypto_store_lock", None)
+        started = getattr(self, "_crypto_db_start", None)
+        self._crypto_db = self._crypto_db_start = self._crypto_store_lock = None
+        try:
+            if started:
+                await asyncio.wait([started])  # stop() misses a connection that is still being opened
+            if db:
+                await db.stop()
+        except Exception:
+            logger.debug("Matrix: could not close crypto DB on disconnect", exc_info=True)
+        finally:
+            if lock:
+                lock.close()
+
+    async def _close_client(self) -> None:
         self._closing = True
         self._catch_up.flush_backlog()
         if self._sync_task and not self._sync_task.done():
             self._sync_task.cancel()
-            try:
+            with suppress(asyncio.CancelledError, Exception):
                 await self._sync_task
-            except (asyncio.CancelledError, Exception):
-                pass
         for tasks in (self._invite_join_tasks.values(), self._reaction_redaction_tasks):
             pending = list(tasks)
             for task in pending:
@@ -1218,16 +1248,9 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                 await asyncio.gather(*pending, return_exceptions=True)
         self._invite_join_tasks.clear()
         self._reaction_redaction_tasks.clear()
-        if getattr(self, "_crypto_db", None):
-            try:
-                await self._crypto_db.stop()
-            except Exception as exc:
-                logger.debug("Matrix: could not close crypto DB on disconnect: %s", exc)
         if self._client:
             with suppress(Exception):
                 await self._client.api.session.close()
-            self._client = None
-        logger.info("Matrix: disconnected")
 
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None,
@@ -1241,8 +1264,9 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                 return SendResult(success=False, error="turn_cancelled")
             msg_content = self._build_text_message_content(chunk)
             self._apply_relation_metadata(msg_content, reply_to=reply_to, metadata=metadata)
+            txn_id = uuid.uuid4().hex  # shared with the retry: the homeserver drops a repeat it already accepted
             try:
-                last_event_id = await self._send_room_message(chat_id, msg_content)
+                last_event_id = await self._send_room_message(chat_id, msg_content, txn_id)
                 if await self._redact_cancelled_delivery(chat_id, last_event_id, metadata):
                     return SendResult(success=False, error="turn_cancelled")
                 logger.info("Matrix: sent event %s to %s", last_event_id, chat_id)
@@ -1254,7 +1278,7 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                     await self._client.crypto.share_keys()
                     if self._delivery_cancelled(metadata):
                         return SendResult(success=False, error="turn_cancelled")
-                    last_event_id = await self._send_room_message(chat_id, msg_content)
+                    last_event_id = await self._send_room_message(chat_id, msg_content, txn_id)
                     if await self._redact_cancelled_delivery(chat_id, last_event_id, metadata):
                         return SendResult(success=False, error="turn_cancelled")
                     logger.info("Matrix: sent event %s to %s (after key share)", last_event_id, chat_id)
@@ -1263,10 +1287,11 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                     return SendResult(success=False, error=str(retry_exc))
         return SendResult(success=True, message_id=last_event_id)
 
-    async def _send_room_message(self, chat_id: str, msg_content: dict[str, Any]) -> str:
+    async def _send_room_message(self, chat_id: str, msg_content: dict[str, Any], txn_id: str) -> str:
         """Send one m.room.message event (45s cap) and return its event ID as str."""
         event_id = await asyncio.wait_for(
-            self._client.send_message_event(RoomID(chat_id), EventType.ROOM_MESSAGE, msg_content), timeout=45)
+            self._client.send_message_event(RoomID(chat_id), EventType.ROOM_MESSAGE, msg_content, txn_id=txn_id),
+            timeout=45)
         return str(event_id)
 
     async def create_handoff_thread(self, parent_chat_id: str, name: str) -> Optional[str]:

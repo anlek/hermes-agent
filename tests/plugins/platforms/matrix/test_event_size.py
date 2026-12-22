@@ -47,7 +47,7 @@ async def test_sends_and_budget_sized_edits_fit_one_event():
     adapter = _make_adapter()
     sent, edits = [], []
 
-    async def send_room_message(chat_id, content):
+    async def send_room_message(chat_id, content, _txn_id):
         sent.append(content)
         return "$sent"
 

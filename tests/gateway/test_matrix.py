@@ -1563,7 +1563,7 @@ class TestMatrixEncryptedSendFallback:
         assert result.success is True
         assert result.message_id == "$event123"
         mock_crypto.share_keys.assert_awaited_once()
-        assert fake_client.send_message_event.await_count == 2
+        assert len({c.kwargs["txn_id"] for c in fake_client.send_message_event.await_args_list}) == 1  # one delivery
 
 
 # ---------------------------------------------------------------------------

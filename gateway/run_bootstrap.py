@@ -356,6 +356,7 @@ async def _start_gateway_start_control_socket(runner):
         from gateway.run_platform_reconcile import reconcile_platforms_verb
         from gateway.run_active_work_verb import active_work_verb
         from gateway.listener.control import listener_identity, replace_listener_verb
+        from gateway.matrix_send_relay import MATRIX_SEND_VERB, matrix_send_verb
         from gateway.relay.link import relay_link_verb
         from gateway.cron_fire import FIRE_VERB, RUN_NOW_VERB, cron_fire_verb, cron_run_now_verb
         from gateway.drain_control import RESTART_WAIT_REASON
@@ -502,6 +503,8 @@ async def _start_gateway_start_control_socket(runner):
                            # The per-gateway relay secret exists only in this process: the dashboard
                            # mints Team Gateway link codes through it.
                            "relay-link": relay_link_verb,
+                           # The gateway is the one client of its Matrix crypto store: other processes send through it.
+                           MATRIX_SEND_VERB: matrix_send_verb(runner),
                            # The hosted dashboard hands each external-provider (Chronos) fire here, so
                            # scheduled jobs never depend on the API server channel.
                            FIRE_VERB: cron_fire_verb(runner, _main_loop),
