@@ -35,7 +35,7 @@ _POINTER_FILENAME = "gateway.sock.path"
 _IS_WINDOWS = sys.platform == "win32"
 _MAX_UNIX_PATH = 100  # sun_path limit is 104 on macOS/BSD, 108 on Linux; margin for the NUL
 # Single-line JSON in/out; bounded so a misbehaving peer can't balloon memory.
-_MAX_REQUEST_BYTES = 64 * 1024
+_MAX_REQUEST_BYTES = 256 * 1024  # a full-length Matrix message, every character JSON-escaped
 _MAX_RESPONSE_BYTES = 512 * 1024
 _DEFAULT_CLIENT_TIMEOUT = 2.0
 # Store allows the handler's loop wait plus a round trip. Other updaters have shorter
@@ -408,7 +408,7 @@ class GatewayControlServer:
             cleanup_options = {"cleanup_socket": False} if sys.version_info >= (3, 13) else {}
             try:
                 self._server = await asyncio.start_unix_server(
-                    self._handle_connection, path=str(bind_path), **cleanup_options
+                    self._handle_connection, path=str(bind_path), limit=_MAX_REQUEST_BYTES, **cleanup_options
                 )
             except OSError as exc:
                 # A Docker Desktop bind mount can hide a stale socket from stat() yet still refuse
@@ -418,7 +418,7 @@ class GatewayControlServer:
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(bind_path)
                 self._server = await asyncio.start_unix_server(
-                    self._handle_connection, path=str(bind_path), **cleanup_options
+                    self._handle_connection, path=str(bind_path), limit=_MAX_REQUEST_BYTES, **cleanup_options
                 )
         finally:
             os.umask(old_umask)

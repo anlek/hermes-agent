@@ -224,14 +224,17 @@ async def _send_matrix_via_adapter(pconfig, chat_id, message, media_files=None, 
     metadata = {"thread_id": thread_id} if thread_id else None
     from gateway.config import Platform
     try:
-        _, live_adapter = _live_adapter(Platform.MATRIX, chat_id, thread_id, lookup_failed_warning=(
+        runner, live_adapter = _live_adapter(Platform.MATRIX, chat_id, thread_id, lookup_failed_warning=(
             "Matrix: live gateway adapter lookup failed; falling back to an "
             "ephemeral connect (may re-init E2EE per send)"))
     except SharedBotTargetRefused as e:
         return _error(str(e))
     if live_adapter is not None:
         # Owned by the gateway — must NOT be disconnected (return before the ephemeral ``finally``).
-        return await _matrix_send_core(live_adapter, chat_id, message, media_files, metadata)
+        from gateway.outbound.send import _dispatch_on_gateway_loop
+        return await _dispatch_on_gateway_loop(
+            runner, lambda: _matrix_send_core(live_adapter, chat_id, message, media_files, metadata),
+            "send_message: failed to schedule Matrix send on gateway loop")
     from gateway.matrix_send_relay import relay_matrix_send
     relayed = await asyncio.to_thread(relay_matrix_send, chat_id, message, media_files, thread_id)
     if relayed is not None:

@@ -39,6 +39,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from dataclasses import dataclass, field
 
@@ -79,6 +80,7 @@ from gateway.platforms.base import (
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import ThreadParticipationTracker, authorization_ready, hash_for_log
 from plugins.platforms.matrix.media_download import MatrixMediaTooLarge, download_mxc_capped, read_body_capped
+from plugins.platforms.matrix.adapter_crypto import own_crypto_store, release_crypto_store
 from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitize_matrix_markdown, _sanitize_matrix_html
 from plugins.platforms.matrix.mention_policy import MatrixMentionPolicy
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
@@ -1036,6 +1038,10 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                 raise RuntimeError("Matrix E2EE store directory is not configured")
             mkdir_under_hermes_home(self._store_dir)
             phase = "create"
+            if not await own_crypto_store(self._crypto_db_path, self):
+                logger.error("Matrix: another Hermes process is using the key store %s; not connecting beside it",
+                             self._crypto_db_path)
+                return await self._abort_connect(api)
             if (self._store_dir / "crypto_store.pickle").exists():  # pre-SQLite era
                 logger.info("Matrix: removing legacy crypto_store.pickle (migrated to SQLite)")
                 (self._store_dir / "crypto_store.pickle").unlink()
@@ -1223,6 +1229,7 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                 await self._crypto_db.stop()
             except Exception as exc:
                 logger.debug("Matrix: could not close crypto DB on disconnect: %s", exc)
+        release_crypto_store(self)
         if self._client:
             with suppress(Exception):
                 await self._client.api.session.close()
@@ -1241,8 +1248,9 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                 return SendResult(success=False, error="turn_cancelled")
             msg_content = self._build_text_message_content(chunk)
             self._apply_relation_metadata(msg_content, reply_to=reply_to, metadata=metadata)
+            txn_id = uuid.uuid4().hex  # shared with the retry: the homeserver drops a repeat it already accepted
             try:
-                last_event_id = await self._send_room_message(chat_id, msg_content)
+                last_event_id = await self._send_room_message(chat_id, msg_content, txn_id)
                 if await self._redact_cancelled_delivery(chat_id, last_event_id, metadata):
                     return SendResult(success=False, error="turn_cancelled")
                 logger.info("Matrix: sent event %s to %s", last_event_id, chat_id)
@@ -1254,7 +1262,7 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                     await self._client.crypto.share_keys()
                     if self._delivery_cancelled(metadata):
                         return SendResult(success=False, error="turn_cancelled")
-                    last_event_id = await self._send_room_message(chat_id, msg_content)
+                    last_event_id = await self._send_room_message(chat_id, msg_content, txn_id)
                     if await self._redact_cancelled_delivery(chat_id, last_event_id, metadata):
                         return SendResult(success=False, error="turn_cancelled")
                     logger.info("Matrix: sent event %s to %s (after key share)", last_event_id, chat_id)
@@ -1263,10 +1271,11 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                     return SendResult(success=False, error=str(retry_exc))
         return SendResult(success=True, message_id=last_event_id)
 
-    async def _send_room_message(self, chat_id: str, msg_content: dict[str, Any]) -> str:
+    async def _send_room_message(self, chat_id: str, msg_content: dict[str, Any], txn_id: str) -> str:
         """Send one m.room.message event (45s cap) and return its event ID as str."""
         event_id = await asyncio.wait_for(
-            self._client.send_message_event(RoomID(chat_id), EventType.ROOM_MESSAGE, msg_content), timeout=45)
+            self._client.send_message_event(RoomID(chat_id), EventType.ROOM_MESSAGE, msg_content, txn_id=txn_id),
+            timeout=45)
         return str(event_id)
 
     async def create_handoff_thread(self, parent_chat_id: str, name: str) -> Optional[str]:

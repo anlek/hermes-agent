@@ -1,6 +1,7 @@
 """``hermes send`` / worker processes hand Matrix sends to the gateway that owns the crypto store."""
 
 import asyncio
+import fcntl
 import sys
 from types import SimpleNamespace
 
@@ -41,7 +42,7 @@ def send_from_another_process(tmp_path, monkeypatch):
                         SimpleNamespace(MatrixAdapter=_SecondClient))
     monkeypatch.setattr(_SecondClient, "opened", 0)
 
-    async def run(adapter, *, served=True):
+    async def run(adapter, *, served=True, message="hello"):
         loop = asyncio.get_running_loop()
         runner = SimpleNamespace(
             _gateway_loop=loop, session_runtime_descriptor={}, session_ticket_store=None,
@@ -55,7 +56,7 @@ def send_from_another_process(tmp_path, monkeypatch):
         assert server is not None
         try:
             return await _send_matrix_via_adapter(
-                SimpleNamespace(enabled=True, token="tok", extra={}), ROOM, "hello", thread_id="$thread")
+                SimpleNamespace(enabled=True, token="tok", extra={}), ROOM, message, thread_id="$thread")
         finally:
             await server.stop()
             server.cleanup_files()
@@ -65,7 +66,8 @@ def send_from_another_process(tmp_path, monkeypatch):
 
 @pytest.mark.platforms("posix")
 @pytest.mark.asyncio
-async def test_running_gateway_does_the_send_on_its_own_loop(send_from_another_process):
+@pytest.mark.parametrize("message", ["hello", "\U0001f600" * 15_000])  # the longest chunk the sender makes
+async def test_running_gateway_does_the_send_on_its_own_loop(send_from_another_process, message):
     sent = []
 
     class Live:
@@ -73,10 +75,10 @@ async def test_running_gateway_does_the_send_on_its_own_loop(send_from_another_p
             sent.append((asyncio.get_running_loop(), chat_id, message, metadata))
             return SimpleNamespace(success=True, message_id="$live")
 
-    result = await send_from_another_process(Live())
+    result = await send_from_another_process(Live(), message=message)
 
     assert (result["success"], result["message_id"]) == (True, "$live")
-    assert sent == [(asyncio.get_running_loop(), ROOM, "hello", {"thread_id": "$thread"})]
+    assert sent == [(asyncio.get_running_loop(), ROOM, message, {"thread_id": "$thread"})]
     assert _SecondClient.opened == 0
 
 
@@ -89,3 +91,21 @@ async def test_one_off_client_opens_only_when_no_gateway_serves_the_profile(
 
     assert ("error" in result) is served
     assert _SecondClient.opened == opened
+
+
+def test_a_send_from_a_worker_thread_runs_on_the_gateway_loop(monkeypatch):
+    async def main():
+        loops = []
+
+        class Live:
+            async def send(self, chat_id, message, metadata=None):
+                loops.append(asyncio.get_running_loop())
+                return SimpleNamespace(success=True, message_id="$live")
+
+        runner = SimpleNamespace(_gateway_loop=asyncio.get_running_loop(), adapters={Platform.MATRIX: Live()})
+        monkeypatch.setattr(gateway_run, "_gateway_runner_ref", lambda: runner)
+        result = await asyncio.to_thread(asyncio.run, _send_matrix_via_adapter(None, ROOM, "hello"))
+        assert result["success"] is True
+        assert loops == [asyncio.get_running_loop()]
+
+    asyncio.run(main())

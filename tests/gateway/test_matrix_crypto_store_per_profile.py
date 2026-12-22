@@ -115,3 +115,53 @@ def test_recovery_key_dir_outside_every_named_home_gets_no_elevated_grant(tmp_pa
     assert matrix_adapter._get_matrix_recovery_key_output_target() == (target, "")
     assert matrix_adapter._write_matrix_recovery_key_output_file("key") == target
     assert granted == []
+
+
+@pytest.mark.platforms("posix")
+def test_one_process_at_a_time_has_a_client_on_a_store(tmp_path, monkeypatch):
+    """A second client's sends leave the first one's next room key unreadable (#102181). Checking for a
+    gateway before a one-off connect is not atomic with either start, so the store has its own lock."""
+    import fcntl
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from plugins.platforms.matrix import adapter_crypto
+    from tests.gateway.test_matrix import _make_fake_mautrix
+
+    monkeypatch.setattr(adapter_crypto, "_STORE_WAIT_SECONDS", 0)
+    monkeypatch.setattr(matrix_adapter, "_check_e2ee_deps", lambda: True)
+    for step in ("_migrate_legacy_crypto_pickle", "_verify_device_keys_on_server", "_verify_or_bootstrap_cross_signing"):
+        monkeypatch.setattr(matrix_adapter.MatrixAdapter, step, AsyncMock(return_value=True))
+
+    def adapter_on_store():
+        adapter = _make_adapter()
+        adapter._store_dir, adapter._encryption, adapter._e2ee_mode = tmp_path, True, "optional"
+        return adapter
+
+    async def open_store(adapter):
+        api = MagicMock(session=MagicMock(close=AsyncMock()))
+        return await adapter._connect_setup_e2ee(MagicMock(device_id=None), api, MagicMock())
+
+    def take_from_another_process():
+        """Its own open file, as another process has; None while the store is taken."""
+        other = open(tmp_path / "crypto.db.owner.lock", "a+", encoding="utf-8")
+        try:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            other.close()
+            return None
+        return other
+
+    async def scenario():
+        first, reconnected = adapter_on_store(), adapter_on_store()
+        other = take_from_another_process()
+        assert await open_store(first) is False
+        assert first._crypto_db is None  # refused before the store was opened, optional mode included
+        other.close()
+        assert await open_store(first) is True
+        assert await open_store(reconnected) is True  # same process: a dropped predecessor cannot lock it out
+        await first.disconnect()
+        assert take_from_another_process() is None
+        await reconnected.disconnect()
+        take_from_another_process().close()
+
+    with patch.dict("sys.modules", _make_fake_mautrix()):
+        asyncio.run(scenario())
