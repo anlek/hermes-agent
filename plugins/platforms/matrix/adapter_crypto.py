@@ -13,7 +13,6 @@ logger = logging.getLogger(__name__)
 
 # A one-off sender holds a store for seconds; the gateway's own connect deadline is 30 s.
 _STORE_WAIT_SECONDS = 10.0
-_owned_stores: dict[Path, tuple[IO, Any]] = {}  # lock path -> (locked handle, owning adapter)
 
 
 def _try_lock(path: Path) -> IO | None:
@@ -25,27 +24,17 @@ def _try_lock(path: Path) -> IO | None:
     return None
 
 
-async def own_crypto_store(db_path: Path, owner: Any) -> bool:
-    """Make this process the only one with a client on ``db_path``; False when another keeps it.
+async def lock_crypto_store(db_path: Path) -> IO | None:
+    """The lock that makes the caller the only client on ``db_path`` until it closes it; None when
+    another client, in this process or any other, keeps the store.
 
     mautrix never re-reads the Olm ratchets it caches, so sends by a second client leave the first
     one's next room key unreadable (#102181). The lock is the kernel's: it ends with its holder, and
-    it sits beside the store, so a different ``HOME`` cannot miss it. Adapters of one process share
-    it, so a reconnect is never locked out by a predecessor dropped without ``disconnect()``."""
+    it sits beside the store, so a different ``HOME`` cannot miss it."""
     path, deadline = db_path.with_name(f"{db_path.name}.owner.lock"), time.monotonic() + _STORE_WAIT_SECONDS
-    while (handle := _owned_stores[path][0] if path in _owned_stores else _try_lock(path)) is None:
-        if time.monotonic() >= deadline:
-            return False
+    while (lock := _try_lock(path)) is None and time.monotonic() < deadline:
         await asyncio.sleep(0.2)
-    _owned_stores[path] = (handle, owner)
-    return True
-
-
-def release_crypto_store(owner: Any) -> None:
-    for path, (handle, holder) in list(_owned_stores.items()):
-        if holder is owner:
-            del _owned_stores[path]
-            handle.close()
+    return lock
 
 
 class _CryptoStateStore:

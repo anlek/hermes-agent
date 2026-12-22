@@ -80,7 +80,7 @@ from gateway.platforms.base import (
 from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import ThreadParticipationTracker, authorization_ready, hash_for_log
 from plugins.platforms.matrix.media_download import MatrixMediaTooLarge, download_mxc_capped, read_body_capped
-from plugins.platforms.matrix.adapter_crypto import own_crypto_store, release_crypto_store
+from plugins.platforms.matrix.adapter_crypto import lock_crypto_store
 from plugins.platforms.matrix.adapter_html import _latex_to_tokens, _pre_sanitize_matrix_markdown, _sanitize_matrix_html
 from plugins.platforms.matrix.mention_policy import MatrixMentionPolicy
 from plugins.platforms.matrix.session_proxy import matrix_redaction_proxy
@@ -670,6 +670,7 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
         self._device_id_unverified: bool = False
         self._client: Any = None  # mautrix.client.Client
         self._crypto_db: Any = None  # mautrix.util.async_db.Database
+        self._crypto_store_lock: Any = None  # held from E2EE setup to disconnect()
         self._store_dir: Optional[Path] = None  # pinned per profile in connect()
         self._sync_task: Optional[asyncio.Task] = None
         self._invite_join_tasks: dict[str, asyncio.Task] = {}
@@ -1038,8 +1039,9 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                 raise RuntimeError("Matrix E2EE store directory is not configured")
             mkdir_under_hermes_home(self._store_dir)
             phase = "create"
-            if not await own_crypto_store(self._crypto_db_path, self):
-                logger.error("Matrix: another Hermes process is using the key store %s; not connecting beside it",
+            self._crypto_store_lock = await lock_crypto_store(self._crypto_db_path)
+            if self._crypto_store_lock is None:
+                logger.error("Matrix: another client is using the key store %s; not connecting beside it",
                              self._crypto_db_path)
                 return await self._abort_connect(api)
             if (self._store_dir / "crypto_store.pickle").exists():  # pre-SQLite era
@@ -1207,14 +1209,21 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
         return True
 
     async def disconnect(self) -> None:
+        try:
+            await self._close_client()
+        finally:  # a teardown cancelled at the runner's deadline must not keep its successor out
+            self._client = None
+            if getattr(self, "_crypto_store_lock", None):
+                self._crypto_store_lock.close()
+                self._crypto_store_lock = None
+
+    async def _close_client(self) -> None:
         self._closing = True
         self._catch_up.flush_backlog()
         if self._sync_task and not self._sync_task.done():
             self._sync_task.cancel()
-            try:
+            with suppress(asyncio.CancelledError, Exception):
                 await self._sync_task
-            except (asyncio.CancelledError, Exception):
-                pass
         for tasks in (self._invite_join_tasks.values(), self._reaction_redaction_tasks):
             pending = list(tasks)
             for task in pending:
@@ -1227,13 +1236,11 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
         if getattr(self, "_crypto_db", None):
             try:
                 await self._crypto_db.stop()
-            except Exception as exc:
-                logger.debug("Matrix: could not close crypto DB on disconnect: %s", exc)
-        release_crypto_store(self)
+            except Exception:
+                logger.debug("Matrix: could not close crypto DB on disconnect", exc_info=True)
         if self._client:
             with suppress(Exception):
                 await self._client.api.session.close()
-            self._client = None
         logger.info("Matrix: disconnected")
 
     async def send(

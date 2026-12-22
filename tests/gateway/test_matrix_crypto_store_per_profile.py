@@ -118,7 +118,7 @@ def test_recovery_key_dir_outside_every_named_home_gets_no_elevated_grant(tmp_pa
 
 
 @pytest.mark.platforms("posix")
-def test_one_process_at_a_time_has_a_client_on_a_store(tmp_path, monkeypatch):
+def test_one_client_at_a_time_on_a_store(tmp_path, monkeypatch):
     """A second client's sends leave the first one's next room key unreadable (#102181). Checking for a
     gateway before a one-off connect is not atomic with either start, so the store has its own lock."""
     import fcntl
@@ -151,16 +151,19 @@ def test_one_process_at_a_time_has_a_client_on_a_store(tmp_path, monkeypatch):
         return other
 
     async def scenario():
-        first, reconnected = adapter_on_store(), adapter_on_store()
+        first, second = adapter_on_store(), adapter_on_store()
         other = take_from_another_process()
         assert await open_store(first) is False
         assert first._crypto_db is None  # refused before the store was opened, optional mode included
         other.close()
         assert await open_store(first) is True
-        assert await open_store(reconnected) is True  # same process: a dropped predecessor cannot lock it out
-        await first.disconnect()
+        assert await open_store(second) is False  # nor beside a client of this process
         assert take_from_another_process() is None
-        await reconnected.disconnect()
+        await first.disconnect()
+        assert await open_store(second) is True
+        second._crypto_db.stop = AsyncMock(side_effect=asyncio.CancelledError)  # the runner's teardown deadline
+        with pytest.raises(asyncio.CancelledError):
+            await second.disconnect()
         take_from_another_process().close()
 
     with patch.dict("sys.modules", _make_fake_mautrix()):

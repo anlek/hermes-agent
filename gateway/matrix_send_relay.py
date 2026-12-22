@@ -58,7 +58,7 @@ def relay_matrix_send(chat_id: str, message: str, media_files: list, thread_id: 
 
     Once a gateway was reached, anything but its answer is an error: connecting anyway would open the
     second client this exists to prevent, and could send the message twice. A gateway that is there but
-    cannot be reached is caught by the store's own lock (``own_crypto_store``) when the caller connects."""
+    cannot be reached is caught by the store's own lock (``lock_crypto_store``) when the caller connects."""
     from gateway.control_socket import query_gateway_control_checked
     from hermes_constants import get_default_hermes_root, get_hermes_home
 
