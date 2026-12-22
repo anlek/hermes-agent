@@ -670,6 +670,7 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
         self._device_id_unverified: bool = False
         self._client: Any = None  # mautrix.client.Client
         self._crypto_db: Any = None  # mautrix.util.async_db.Database
+        self._crypto_db_start: Optional[asyncio.Future] = None
         self._crypto_store_lock: Any = None  # held from E2EE setup to disconnect()
         self._store_dir: Optional[Path] = None  # pinned per profile in connect()
         self._sync_task: Optional[asyncio.Task] = None
@@ -1049,8 +1050,8 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                 (self._store_dir / "crypto_store.pickle").unlink()
             crypto_db = Database.create(
                 f"sqlite:///{self._crypto_db_path}", upgrade_table=PgCryptoStore.upgrade_table)
-            self._crypto_db = crypto_db  # before start(): a connect cancelled in it still has a store to close
-            await crypto_db.start()
+            self._crypto_db, self._crypto_db_start = crypto_db, asyncio.ensure_future(crypto_db.start())
+            await asyncio.shield(self._crypto_db_start)  # a connect cancelled here leaves it to disconnect()
             _acct_id = self._user_id or "hermes"
             # Key on the RESOLVED client.device_id (token's real device), not the configured
             # one, or the Olm account is stored under a key that can never be looked up.
@@ -1218,8 +1219,11 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
 
     async def _close_crypto_store(self) -> None:
         db, lock = getattr(self, "_crypto_db", None), getattr(self, "_crypto_store_lock", None)
-        self._crypto_db = self._crypto_store_lock = None
+        started = getattr(self, "_crypto_db_start", None)
+        self._crypto_db = self._crypto_db_start = self._crypto_store_lock = None
         try:
+            if started:
+                await asyncio.wait([started])  # stop() misses a connection that is still being opened
             if db:
                 await db.stop()
         except Exception:
