@@ -161,9 +161,13 @@ def test_one_client_at_a_time_on_a_store(tmp_path, monkeypatch):
         assert take_from_another_process() is None
         await first.disconnect()
         assert await open_store(second) is True
-        second._crypto_db.stop = AsyncMock(side_effect=asyncio.CancelledError)  # the runner's teardown deadline
-        with pytest.raises(asyncio.CancelledError):
-            await second.disconnect()
+        closed = asyncio.Event()
+        second._crypto_db.stop = closed.wait
+        with pytest.raises(TimeoutError):  # the runner's teardown deadline, with work still on the store
+            await asyncio.wait_for(second.disconnect(), timeout=0.05)
+        assert take_from_another_process() is None
+        closed.set()
+        await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}))
         take_from_another_process().close()
 
     with patch.dict("sys.modules", _make_fake_mautrix()):

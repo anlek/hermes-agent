@@ -1211,11 +1211,22 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
     async def disconnect(self) -> None:
         try:
             await self._close_client()
-        finally:  # a teardown cancelled at the runner's deadline must not keep its successor out
+        finally:  # the runner cancels a slow teardown; the store still closes, and only then admits a successor
             self._client = None
-            if getattr(self, "_crypto_store_lock", None):
-                self._crypto_store_lock.close()
-                self._crypto_store_lock = None
+            await asyncio.shield(self._close_crypto_store())
+        logger.info("Matrix: disconnected")
+
+    async def _close_crypto_store(self) -> None:
+        db, lock = getattr(self, "_crypto_db", None), getattr(self, "_crypto_store_lock", None)
+        self._crypto_db = self._crypto_store_lock = None
+        try:
+            if db:
+                await db.stop()
+        except Exception:
+            logger.debug("Matrix: could not close crypto DB on disconnect", exc_info=True)
+        finally:
+            if lock:
+                lock.close()
 
     async def _close_client(self) -> None:
         self._closing = True
@@ -1233,15 +1244,9 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                 await asyncio.gather(*pending, return_exceptions=True)
         self._invite_join_tasks.clear()
         self._reaction_redaction_tasks.clear()
-        if getattr(self, "_crypto_db", None):
-            try:
-                await self._crypto_db.stop()
-            except Exception:
-                logger.debug("Matrix: could not close crypto DB on disconnect", exc_info=True)
         if self._client:
             with suppress(Exception):
                 await self._client.api.session.close()
-        logger.info("Matrix: disconnected")
 
     async def send(
         self, chat_id: str, content: str, reply_to: Optional[str] = None,
