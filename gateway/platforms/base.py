@@ -4467,12 +4467,14 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         finally:
             cleanup.close()
             async def finish(owned=True):  # not owned: event-only cleanup, a newer guard keeps the session
-                await self._release_turn_marker(event)
+                try:
+                    await self._release_turn_marker(event)
+                finally:  # event-scoped, so also when not owned; a failed marker release still answers
+                    if external_request_id and not requeued:
+                        self.gateway_runner._resolve_external_turn(event, error_code="turn_cancelled" if cancelled() else external_error)
+                    if active_events.get(session_key) is event:
+                        active_events.pop(session_key, None)
                 event._turn_marker_handoff = False  # a later run of this object clears its own marker
-                if external_request_id and not requeued:  # event-scoped, so also when not owned
-                    self.gateway_runner._resolve_external_turn(event, error_code="turn_cancelled" if cancelled() else external_error)
-                if active_events.get(session_key) is event:
-                    active_events.pop(session_key, None)
                 run_gen = getattr(interrupt_event, "_hermes_run_generation", None) if generation is None else generation
                 if not owned:
                     if (stamped := turn_run_generation(event)) is not None:
