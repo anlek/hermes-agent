@@ -2579,7 +2579,7 @@ async def test_matrix_text_delivery_rechecks_cancellation_between_chunks(monkeyp
     cancelled = False
     client = SimpleNamespace()
 
-    async def send_message_event(*_args):
+    async def send_message_event(*_args, **_kwargs):
         nonlocal cancelled
         cancelled = True
         return "$first"
@@ -2690,7 +2690,7 @@ async def test_matrix_media_send_redacts_event_if_cancelled_during_send(monkeypa
     client = SimpleNamespace()
     client.upload_media = AsyncMock(return_value="mxc://example.com/uploaded")
 
-    async def send_message_event(*_args):
+    async def send_message_event(*_args, **_kwargs):
         nonlocal cancelled
         cancelled = True
         return "$late-media"
