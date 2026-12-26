@@ -32,6 +32,9 @@ tests/tools/test_tts_command_providers.py"
 # so only failures reach the Matrix room. Every run is recorded in STATUS_FILE and stderr.
 status() { printf '%s %s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$1" "$2" > "$STATUS_FILE"; echo "$LOG_TAG: $1 $2" >&2; }
 fail() { status FAILED "$1"; echo "hermes fork sync FAILED: $1"; exit 1; }
+# After the merge is committed: drop it. Git makes the same one again, and a kept one stops every later run,
+# even once the cause is fixed on the fork's main (2026-12-23 to 25).
+fail_merged() { git checkout --quiet -B fork-sync "$FORK_REMOTE/main" || fail "$1 (and fork-sync could not be reset)"; fail "$1"; }
 
 # The fork lets the Matrix extras install on macOS, by editing the platform marker on the very lines that
 # carry upstream's version pins, so every bump of those pins conflicts (2026-12-19). Replay that edit on
@@ -97,17 +100,18 @@ if ! git -c user.name="fork-sync" -c user.email="helix@eightstory.com" \
 fi
 
 for f in gateway/trusted_matrix_turn.py scripts/check_talk_to_helix.sh; do
-  [ -f "$f" ] || fail "$f missing after merge; feature lost"
+  [ -f "$f" ] || fail_merged "$f missing after merge; feature lost"
 done
 
+upstream=$(git rev-parse --short "$UPSTREAM_REMOTE/main")
 ulimit -n 10240 2>/dev/null || true   # macOS default 256 fds breaks the api_server tests
 if ! scripts/run_tests.sh -j 4 $TESTS > "$TEST_LOG" 2>&1; then
   tail -20 "$TEST_LOG" || true
-  fail "Talk to Helix tests failed after merging upstream; see $TEST_LOG (branch fork-sync kept for repair)"
+  fail_merged "Talk to Helix tests failed after merging upstream $upstream; see $TEST_LOG. Fix it in a pull request on the fork's main; the next run tries again"
 fi
 
 # LEFTHOOK=0: upstream's pre-push hook checks a contributor's own small change. On a merge it
 # judges thousands of upstream lines (size caps, type-checker false positives), takes minutes and
 # needs the dev environment; on 2026-12-10 it blocked the sync for a week. The tests above are the gate.
-LEFTHOOK=0 git push --quiet "$FORK_REMOTE" fork-sync:main || fail "push to $FORK_REMOTE main failed"
+LEFTHOOK=0 git push --quiet "$FORK_REMOTE" fork-sync:main || fail_merged "push to $FORK_REMOTE main failed"
 status OK "merged upstream $(git rev-parse --short "$UPSTREAM_REMOTE/main") into fork main $(git rev-parse --short HEAD); run 'hermes update' to deploy"

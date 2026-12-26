@@ -115,8 +115,9 @@ Since 2026-09-26 the Studio checkout's `origin` is the fork
   nightly at 04:25 by the Studio's MyFleet update job (`scripts/nightly-update.sh` in the
   MyFleet repo), which then runs `hermes update`. It merges `upstream/main` into the
   fork's `main` in the worktree `~/code/helix/hermes-fork-sync`, runs the Talk to Helix
-  tests, and pushes only if they pass. A conflict or test failure changes nothing and is
-  reported by the nightly job; the merge is then finished by hand on branch `fork-sync`.
+  tests, and pushes only if they pass. A conflict or test failure changes nothing, is
+  reported by the nightly job, and is tried again the next night. Fix a test failure in a
+  pull request on the fork's `main`; finish a conflict by hand on branch `fork-sync`.
 - Merging by hand after a conflict (the script aborts its merge, so start it again): in
   `~/code/helix/hermes-fork-sync`, run `git fetch origin main && git fetch upstream main`,
   `git checkout -B fork-sync origin/main`, then `git merge --no-ff upstream/main`.
