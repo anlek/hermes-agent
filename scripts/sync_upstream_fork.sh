@@ -1,13 +1,12 @@
 #!/bin/sh
 # Merge NousResearch/hermes-agent main into the anlek/hermes-agent fork's main,
-# but only when the Talk to Helix gateway tests still pass afterwards.
+# but only when the tests of the fork's own changes still pass afterwards.
 #
-# Why this exists: the Talk to Helix route (POST /v1/platform-turns/matrix) is a
-# Studio-local feature. `hermes update` on a checkout of the upstream repo does
-# `git reset --hard origin/main` when history diverges, which silently deleted
-# the feature three times (2026-08-03, 2026-08-19, 2026-09-22). The Studio's
+# Why this exists: `hermes update` on a checkout of the upstream repo does
+# `git reset --hard origin/main` when history diverges, which silently deleted the
+# fork's changes three times (2026-08-03, 2026-08-19, 2026-09-22). The Studio's
 # origin is therefore the fork; upstream only reaches main through this script,
-# and only with the feature's tests green. A failed merge changes nothing.
+# and only with those tests green. A failed merge changes nothing.
 #
 # Runs from a dedicated worktree so the live gateway checkout is never touched.
 set -eu
@@ -21,12 +20,14 @@ STATUS_FILE=${STATUS_FILE:-/Users/hermesagent/.hermes/logs/fork-sync.status}
 TEST_LOG=${STATUS_FILE%.status}-tests.log
 LOG_TAG="fork-sync $(date '+%Y-%m-%d %H:%M:%S')"
 
-# test_trusted_matrix_current_gateway.py is omitted: it needs mautrix, which macOS
-# installs do not ship; run it by hand with a scratch mautrix when touching the seam.
-TESTS="tests/gateway/test_trusted_matrix_turn.py \
-tests/gateway/test_matrix.py \
-tests/gateway/test_api_server.py \
-tests/tools/test_tts_command_providers.py"
+# The fork's own changes: Matrix (strict mentions, voice messages, one client per key store, sending
+# through the gateway) and the guard that keeps tests out of the live home.
+TESTS="tests/gateway/test_matrix.py \
+tests/gateway/test_matrix_crypto_store_per_profile.py \
+tests/gateway/test_matrix_send_relay.py \
+tests/gateway/test_matrix_strict_mentions.py \
+tests/plugins/platforms/matrix \
+tests/test_live_home_guard.py"
 
 # OK is silent on stdout (Hermes cron --no-agent delivers stdout only when non-empty),
 # so only failures reach the Matrix room. Every run is recorded in STATUS_FILE and stderr.
@@ -59,7 +60,7 @@ resolve_packaging() {
     [ -s "$tmp/want" ] && cmp -s "$tmp/want" "$tmp/have" || { why="uv.lock has other package versions than upstream"; return 1; }
   git add pyproject.toml uv.lock &&
     LEFTHOOK=0 git -c user.name="fork-sync" -c user.email="helix@eightstory.com" commit --quiet \
-      -m "Merge upstream main $(git rev-parse --short MERGE_HEAD) into fork (Talk to Helix kept)" || { why="commit failed"; return 1; }
+      -m "Merge upstream main $(git rev-parse --short MERGE_HEAD) into fork (fork changes kept)" || { why="commit failed"; return 1; }
 }
 why=
 
@@ -87,7 +88,7 @@ fi
 
 if ! git -c user.name="fork-sync" -c user.email="helix@eightstory.com" \
      merge --no-edit --no-ff "$UPSTREAM_REMOTE/main" \
-     -m "Merge upstream main $(git rev-parse --short "$UPSTREAM_REMOTE/main") into fork (Talk to Helix kept)"; then
+     -m "Merge upstream main $(git rev-parse --short "$UPSTREAM_REMOTE/main") into fork (fork changes kept)"; then
   conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
   case "$conflicts" in
     "pyproject.toml uv.lock "|"pyproject.toml "|"uv.lock ") resolve_packaging || conflicts="$conflicts(automatic packaging merge failed: $why)" ;;
@@ -99,15 +100,15 @@ if ! git -c user.name="fork-sync" -c user.email="helix@eightstory.com" \
   fi
 fi
 
-for f in gateway/trusted_matrix_turn.py scripts/check_talk_to_helix.sh; do
-  [ -f "$f" ] || fail_merged "$f missing after merge; feature lost"
+for f in $TESTS; do
+  [ -e "$f" ] || fail_merged "$f missing after merge; the fork's change may be lost"
 done
 
 upstream=$(git rev-parse --short "$UPSTREAM_REMOTE/main")
-ulimit -n 10240 2>/dev/null || true   # macOS default 256 fds breaks the api_server tests
+ulimit -n 10240 2>/dev/null || true   # macOS allows 256 open files by default, too few for the tests
 if ! scripts/run_tests.sh -j 4 $TESTS > "$TEST_LOG" 2>&1; then
   tail -20 "$TEST_LOG" || true
-  fail_merged "Talk to Helix tests failed after merging upstream $upstream; see $TEST_LOG. Fix it in a pull request on the fork's main; the next run tries again"
+  fail_merged "tests of the fork's changes failed after merging upstream $upstream; see $TEST_LOG. Fix it in a pull request on the fork's main; the next run tries again"
 fi
 
 # LEFTHOOK=0: upstream's pre-push hook checks a contributor's own small change. On a merge it
