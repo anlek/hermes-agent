@@ -36,11 +36,11 @@ fail() { status FAILED "$1"; echo "hermes fork sync FAILED: $1"; exit 1; }
 # even once the cause is fixed on the fork's main (2026-12-23 to 25).
 fail_merged() { git checkout --quiet -B fork-sync "$FORK_REMOTE/main" || fail "$1 (and fork-sync could not be reset)"; fail "$1"; }
 
-# The fork lets the Matrix extras install on macOS, by editing the platform marker on the very lines that
+# The fork lets [matrix-e2ee] install on macOS, by editing the platform marker on the very lines that
 # carry upstream's version pins, so every bump of those pins conflicts (2026-12-19). Replay that edit on
 # upstream's side, merge again, and rebuild uv.lock from upstream's. Anything but version numbers changing
 # on those lines is left to a person. Sets $why when it can't; called with ||, so set -e is off in here.
-MACOS_MARKERS="/^matrix(-e2ee)? = \\[/,/^\\]/{/python-olm/!s/sys_platform == 'linux'/sys_platform != 'win32'/;}"
+MACOS_MARKERS="/^matrix-e2ee = \\[/,/^\\]/s/sys_platform == 'linux'/& or sys_platform == 'darwin'/"
 fork_edit() { diff "$1" "$2" > "$tmp/diff"; [ $? = 1 ] && sed -nE '/^[<>]/{s/==[0-9][0-9A-Za-z.]*/==N/g;p;}' "$tmp/diff"; }
 locked() { awk '/^name = /{n=$3} /^version = "/{if (n != "\"python-olm\"") print n, $3}' "$1"; }
 resolve_packaging() {
