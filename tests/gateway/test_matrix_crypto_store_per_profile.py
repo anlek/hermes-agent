@@ -127,6 +127,7 @@ def test_one_client_at_a_time_on_a_store(tmp_path, monkeypatch):
     from tests.gateway.test_matrix import _make_fake_mautrix
 
     monkeypatch.setattr(adapter_crypto, "_STORE_WAIT_SECONDS", 0)
+    monkeypatch.setattr(adapter_crypto, "MissedKeyShares", MagicMock())  # hooks into the real OlmMachine only
     monkeypatch.setattr(matrix_adapter, "_check_e2ee_deps", lambda: True)
     for step in ("_migrate_legacy_crypto_pickle", "_verify_device_keys_on_server", "_verify_or_bootstrap_cross_signing"):
         monkeypatch.setattr(matrix_adapter.MatrixAdapter, step, AsyncMock(return_value=True))
