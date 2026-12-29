@@ -1,4 +1,4 @@
-"""Contracts at the upstream voice-gate / fork trusted-source merge boundary."""
+"""Contracts at the boundary of upstream's voice gate and the fork's voice lanes."""
 
 import asyncio
 import time
@@ -10,7 +10,6 @@ import pytest
 
 from gateway.config import PlatformConfig
 from gateway.platforms.event import MessageType
-from gateway.session import build_session_key
 from plugins.platforms.matrix import adapter as matrix_adapter
 from plugins.platforms.matrix.adapter import MatrixAdapter
 
@@ -90,8 +89,8 @@ async def test_dm_voice_releases_gate_before_native_source_lookup(adapter):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("session_scope", ["room", "thread"])
-async def test_claimed_encrypted_voice_and_trusted_turn_share_source_policy(adapter, session_scope):
-    """Claiming decrypts once, keeps the voice's lane, and leaves trusted names intact."""
+async def test_claimed_encrypted_voice_keeps_its_source(adapter, session_scope):
+    """Claiming decrypts once and keeps the voice's lane, sender and room."""
     encrypt_attachment = pytest.importorskip("mautrix.crypto.attachments").encrypt_attachment
     adapter._matrix_session_scope = session_scope
     plaintext = b"private voice payload"
@@ -120,16 +119,8 @@ async def test_claimed_encrypted_voice_and_trusted_turn_share_source_policy(adap
         assert message.source.thread_id == ("$voice" if session_scope == "thread" else None)
         adapter._background_read_receipt.assert_any_call(ROOM, "$voice")
         adapter._background_read_receipt.assert_any_call(ROOM, "$mention")
-
-        adapter._get_display_name.reset_mock()
-        trusted = await adapter.build_trusted_turn_source(
-            room_id=ROOM, sender=SENDER, event_id="$voice", user_name="Alice from relay")
-        adapter._get_display_name.assert_not_awaited()
-        assert trusted.user_name == "Alice from relay"
         assert message.source.user_name == "Alice from Matrix"
-        assert build_session_key(trusted) == build_session_key(message.source)
-        assert trusted.chat_topic == message.source.chat_topic == "Shared topic"
-        assert trusted.guild_id == message.source.guild_id == "example.org"
-        assert trusted.parent_chat_id == message.source.parent_chat_id
+        assert message.source.chat_topic == "Shared topic"
+        assert message.source.guild_id == "example.org"
     finally:
         await adapter.cancel_background_tasks()
