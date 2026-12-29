@@ -196,7 +196,6 @@ def provider_popen_group_kwargs(os_name: str) -> dict[str, Any]:
 
 def run_command_provider(
     command: str, timeout: float, env_passthrough: Optional[list] = None,
-    cancel_event: Optional[threading.Event] = None,
 ) -> subprocess.CompletedProcess:
     """Run a command-provider shell command with process-tree idle cleanup.
     ``timeout`` is an IDLE timeout, reset whenever the command emits output — a slow-but-alive
@@ -246,11 +245,7 @@ def run_command_provider(
         reader.start()
     deadline = time.monotonic() + timeout
     timed_out = False
-    cancelled = False
     while open_streams:
-        if cancel_event is not None and cancel_event.is_set():
-            cancelled = True
-            break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             timed_out = True
@@ -264,18 +259,12 @@ def run_command_provider(
             continue
         chunks[name].append(chunk)
         deadline = time.monotonic() + timeout
-    while not timed_out and not cancelled:
-        cancelled = cancel_event is not None and cancel_event.is_set()
-        remaining = deadline - time.monotonic()
-        timed_out = remaining <= 0
-        if cancelled or timed_out:
-            break
+    if not timed_out:
         try:
-            proc.wait(timeout=min(0.05, remaining))
-            break
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
-            continue
-    if timed_out or cancelled:
+            timed_out = True
+    if timed_out:
         terminate_command_process_tree(proc)
         for reader in readers:
             reader.join(timeout=0.5)
@@ -286,8 +275,6 @@ def run_command_provider(
     if proc.poll() is not None:
         release_process_group_once_empty(proc.pid, proc=proc)  # a tree we failed to stop stays covered
     stdout, stderr = "".join(chunks["stdout"]), "".join(chunks["stderr"])
-    if cancelled:
-        raise InterruptedError("TTS command cancelled")
     if timed_out:
         raise subprocess.TimeoutExpired(command, timeout, output=stdout, stderr=stderr) from (
             subprocess.TimeoutExpired(command, timeout))
@@ -393,7 +380,6 @@ def _configured_command_tts_output_path(path: Path, config: dict[str, Any]) -> P
 
 def _generate_command_tts(
     text: str, output_path: str, provider_name: str, config: dict[str, Any], tts_config: dict[str, Any],
-    cancel_event: Optional[threading.Event] = None,
 ) -> str:
     """Generate speech by running a user-configured shell command; returns the audio path it wrote.
     Raises ``ValueError`` for bad provider config, ``RuntimeError`` for timeouts / bad exits / no output."""
@@ -421,7 +407,7 @@ def _generate_command_tts(
         }
         command = render_command_template(command_template, placeholders)
         try:
-            run_command_provider(command, timeout, env_passthrough=command_env_passthrough(config), cancel_event=cancel_event)
+            run_command_provider(command, timeout, env_passthrough=command_env_passthrough(config))
         except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"TTS provider '{provider_name}' timed out after {timeout:g}s") from exc
         except subprocess.CalledProcessError as exc:

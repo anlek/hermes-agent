@@ -1056,12 +1056,6 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             return
         turn_state = self._session_state(session_key).turn
         turn_state.agent, turn_state.ctx = agent_holder[0], turn_ctx
-        running = turn_state.running_event()
-        if running is not None and (running.metadata or {}).get("external_turn_cancelled"):
-            # A spoken request that timed out during setup, when no agent could take the interrupt.
-            from agent.interrupt_compat import request_hard_interrupt
-            from gateway.run import _INTERRUPT_REASON_TIMEOUT
-            request_hard_interrupt(agent_holder[0], _INTERRUPT_REASON_TIMEOUT, tool_reason="trusted matrix turn timeout")
         if self._draining:
             self._update_runtime_status("draining")
 
@@ -1407,21 +1401,9 @@ class GatewayTurnMixin(GatewayBackgroundMixin, GatewayTurnPrepareMixin, GatewayT
             pending_event = _dequeue_pending_event(adapter, session_key)
             if self._defer_past_failed_settlement(result, adapter, source, session_key, pending_event):  # ty: ignore[missing-attribute]  # GatewayRunner mixin
                 return None, None
-            if getattr(source, "_external_turn_force_non_streaming", False):
-                # A trusted turn never drains recursively: leave the head (or the next queued event)
-                # in the slot for the adapter's post-handler drain.
-                if pending_event is None:
-                    pending_event = self._promote_queued_event(session_key, adapter, None)
-                if pending_event is not None:
-                    adapter._pending_messages[session_key] = pending_event
-                pending_event = None
-            elif pending_event and getattr(pending_event.source, "_external_turn_force_non_streaming", False):
-                adapter._pending_messages[session_key] = pending_event
-                pending_event = None
-            else:
-                # /queue overflow: promote the next queued event into the consumed "next-up" slot so the
-                # recursive drain sees it (keeps FIFO order; a mid-chain /queue can't jump the queue).
-                pending_event = self._promote_queued_event(session_key, adapter, pending_event)
+            # /queue overflow: promote the next queued event into the consumed "next-up" slot so the
+            # recursive drain sees it (keeps FIFO order; a mid-chain /queue can't jump the queue).
+            pending_event = self._promote_queued_event(session_key, adapter, pending_event)
             if result.get("interrupted") and not pending_event and result.get("interrupt_message"):
                 interrupt_message = result.get("interrupt_message")
                 if _is_control_interrupt_message(interrupt_message):

@@ -1305,15 +1305,11 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
         last_event_id = None
         for chunk in self.truncate_message(
                 self.format_message(content), self.max_message_length, len_fn=self.message_len_fn):
-            if self._delivery_cancelled(metadata):
-                return SendResult(success=False, error="turn_cancelled")
             msg_content = self._build_text_message_content(chunk)
             self._apply_relation_metadata(msg_content, reply_to=reply_to, metadata=metadata)
             txn_id = uuid.uuid4().hex  # shared with the retry: the homeserver drops a repeat it already accepted
             try:
                 last_event_id = await self._send_room_message(chat_id, msg_content, txn_id)
-                if await self._redact_cancelled_delivery(chat_id, last_event_id, metadata):
-                    return SendResult(success=False, error="turn_cancelled")
                 logger.info("Matrix: sent event %s to %s", last_event_id, chat_id)
             except Exception as exc:
                 if not (self._encryption and getattr(self._client, "crypto", None)):
@@ -1321,11 +1317,7 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                     return SendResult(success=False, error=str(exc))
                 try:  # E2EE error: retry once after sharing keys
                     await self._client.crypto.share_keys()
-                    if self._delivery_cancelled(metadata):
-                        return SendResult(success=False, error="turn_cancelled")
                     last_event_id = await self._send_room_message(chat_id, msg_content, txn_id)
-                    if await self._redact_cancelled_delivery(chat_id, last_event_id, metadata):
-                        return SendResult(success=False, error="turn_cancelled")
                     logger.info("Matrix: sent event %s to %s (after key share)", last_event_id, chat_id)
                 except Exception as retry_exc:
                     logger.error("Matrix: failed to send to %s after retry: %s", chat_id, retry_exc)
@@ -1504,8 +1496,6 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
         for idx, (image_url, alt_text) in enumerate(images, start=1):
             if human_delay > 0 and idx > 1:
                 await asyncio.sleep(human_delay)
-            if self._delivery_cancelled(metadata):
-                return
             caption = f"{alt_text} ({idx}/{total})" if alt_text and total > 1 else (alt_text or None)
             if image_url.startswith("file://"):
                 result = await self.send_image_file(
@@ -1707,8 +1697,6 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
             except Exception as exc:
                 logger.error("Matrix: attachment encryption failed: %s", exc)
                 return SendResult(success=False, error=str(exc))
-        if self._delivery_cancelled(metadata):
-            return SendResult(success=False, error="turn_cancelled")
         try:
             mxc_url = await self._client.upload_media(
                 upload_data, mime_type="application/octet-stream" if encrypted else content_type,
@@ -1731,12 +1719,7 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
             if audio_metadata:
                 msg_content["org.matrix.msc1767.audio"] = audio_metadata
         self._apply_relation_metadata(msg_content, reply_to=reply_to, metadata=metadata)
-        if self._delivery_cancelled(metadata):
-            return SendResult(success=False, error="turn_cancelled")
-        result = await self._send_content_event(room_id, msg_content)
-        if result.success and result.message_id and await self._redact_cancelled_delivery(room_id, result.message_id, metadata):
-            return SendResult(success=False, error="turn_cancelled")
-        return result
+        return await self._send_content_event(room_id, msg_content)
 
     async def _room_needs_encrypted_upload(self, room_id: str) -> bool:
         """Resolve unknown room state before uploading, just as for message events."""
@@ -2063,24 +2046,8 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                 body = quote_block + (self._strip_mention(reply_text, source_content) or self._strip_mention(reply_text))
             else:
                 body = self._strip_mention(body, source_content) or self._strip_mention(body)
-        if voice_gate is not None:  # source construction may await display-name lookup or thread persistence
+        if voice_gate is not None:  # decided (parked or passing): don't hold bare mentions any longer
             self._parked_voices.release(room_id, sender, voice_gate, thread_id=thread_id)
-        thread_id, display_name, source = await self._build_native_message_source(
-            room_id=room_id, sender=sender, event_id=event_id, identity=identity,
-            is_dm=is_dm, thread_id=thread_id, is_mentioned=is_mentioned,
-            # m.notice is the bot msgtype convention: flag it for the loop guard and no-pairing rule.
-            # Any sender can pick the msgtype, so it must never widen access: Matrix declares no
-            # allow_bots_env and a notice sender still needs a human rung (#143370).
-            is_bot=source_content.get("msgtype") == "m.notice")
-        self._background_read_receipt(room_id, event_id)
-        return body, is_dm, chat_type, thread_id, display_name, source
-
-    async def _build_native_message_source(
-        self, *, room_id, sender, event_id, identity, is_dm, thread_id,
-        is_mentioned=False, user_name=None, is_bot=False,
-    ):
-        """Build native and relayed sources with identical room/thread/profile policy."""
-        chat_type = "dm" if is_dm else "group"
         # Real thread roots are preserved above; synthetic roots (this event) follow policy: DM
         # @mention threads / DM auto-thread, or room auto-thread unless session_scope pins the room.
         if not thread_id:
@@ -2091,7 +2058,11 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                     self._matrix_session_scope != "room" and self._auto_thread)
             if synthetic:
                 thread_id = event_id
-        display_name = user_name or await self._get_display_name(room_id, sender)
+        display_name = await self._get_display_name(room_id, sender)
+        # m.notice is the bot msgtype convention: flag it for the loop guard and no-pairing rule.
+        # Any sender can pick the msgtype, so it must never widen access: Matrix declares no
+        # allow_bots_env and a notice sender still needs a human rung (#143370).
+        is_bot = source_content.get("msgtype") == "m.notice"
         source = self.build_source(
             chat_id=room_id, chat_name=identity.display_name, chat_type=chat_type, user_id=sender,
             user_name=display_name, thread_id=thread_id, chat_topic=identity.room_topic,
@@ -2104,104 +2075,8 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
         source.shared_session, source.shared_session_assumed = members is None or members > 2, members is None
         if thread_id:
             await self._threads.mark_async(thread_id)  # covers real roots and synthetic ones alike
-        return thread_id, display_name, source
-
-    async def build_trusted_turn_source(
-        self,
-        *,
-        room_id: str,
-        sender: str,
-        event_id: str,
-        user_name: str,
-    ) -> Any:
-        """Build a trusted relay source in the same lane as native Matrix."""
-
-        identity = await self._resolve_room_identity(room_id)
-        is_dm = await self._is_dm_room(room_id)
-        _, _, source = await self._build_native_message_source(
-            room_id=room_id,
-            sender=sender,
-            event_id=event_id,
-            identity=identity,
-            is_dm=is_dm,
-            thread_id=None,
-            user_name=user_name,
-        )
-        return source
-
-    async def build_trusted_turn_preflight_source(
-        self,
-        *,
-        room_id: str,
-        sender: str,
-        user_name: str,
-    ) -> Any:
-        """Build a native-identity source for pre-send profile gating."""
-
-        identity = await self._resolve_room_identity(room_id)
-        is_dm = await self._is_dm_room(room_id)
-        return self.build_source(
-            chat_id=room_id,
-            chat_name=identity.display_name,
-            chat_type="dm" if is_dm else "group",
-            user_id=sender,
-            user_name=user_name,
-            chat_topic=identity.room_topic,
-            guild_id=identity.server_name,
-        )
-
-    async def trusted_turn_readiness(self, room_id: str) -> tuple[bool, Optional[str]]:
-        """Fail closed unless the live Matrix/Olm owner can serve this room."""
-        client = self._client
-        if not self.is_connected or client is None or self._closing:
-            return False, "matrix_disconnected"
-        if not self._encryption:
-            return False, "e2ee_disabled"
-        crypto = getattr(client, "crypto", None)
-        active_device_id = getattr(client, "device_id", None)
-        if (
-            crypto is None
-            or not active_device_id
-            or self._crypto_db is None
-        ):
-            return False, "olm_unavailable"
-        state_store = getattr(crypto, "state_store", None)
-        if state_store is None:
-            return False, "room_unencrypted"
-        try:
-            encrypted = bool(await state_store.is_encrypted(RoomID(room_id)))
-        except Exception:
-            return False, "room_unencrypted"
-        if not encrypted:
-            return False, "room_unencrypted"
-        return True, None
-
-    async def _redact_cancelled_delivery(
-        self,
-        room_id: str,
-        event_id: str,
-        metadata: Optional[dict[str, Any]],
-    ) -> bool:
-        """Best-effort redact an event accepted as cancellation landed."""
-
-        if not self._delivery_cancelled(metadata):
-            return False
-        try:
-            await asyncio.wait_for(
-                self.redact_message(
-                    room_id,
-                    event_id,
-                    "Trusted platform turn cancelled",
-                ),
-                timeout=5.0,
-            )
-        except Exception:
-            logger.warning(
-                "Matrix: could not redact cancelled trusted delivery %s",
-                event_id,
-                exc_info=True,
-            )
-        return True
+        self._background_read_receipt(room_id, event_id)
+        return body, is_dm, chat_type, thread_id, display_name, source
 
     async def _extract_reply_context(
         self, room_id: str, body: str, relates_to: dict

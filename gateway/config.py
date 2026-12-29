@@ -27,78 +27,6 @@ from utils.env import TRUTHY_STRINGS
 
 logger = logging.getLogger(__name__)
 
-import ipaddress
-
-DEFAULT_MATRIX_PLATFORM_TURN_ALLOWED_ROOM_ID = "!mJbmeylVKgmcjSxWCC:eightstory.com"
-MATRIX_PLATFORM_TURN_ALLOWED_ROOM_ID_ENV = "MATRIX_PLATFORM_TURN_ALLOWED_ROOM_ID"
-_DOMAINLESS_MATRIX_ROOM_ID_PATTERN = re.compile(r"^![A-Za-z0-9_-]{43}$")
-_MATRIX_DNS_NAME_PATTERN = re.compile(r"^[A-Za-z0-9.-]+$")
-_MATRIX_PORT_PATTERN = re.compile(r"^[0-9]{1,5}$")
-
-
-def _is_valid_matrix_server_name(value: str) -> bool:
-    """Validate the server-name grammar used by legacy Matrix room IDs."""
-    if value.startswith("["):
-        close_bracket = value.find("]")
-        if close_bracket <= 1:
-            return False
-        host = value[1:close_bracket]
-        suffix = value[close_bracket + 1 :]
-        if suffix and (
-            not suffix.startswith(":")
-            or not _MATRIX_PORT_PATTERN.fullmatch(suffix[1:])
-        ):
-            return False
-        try:
-            ipaddress.IPv6Address(host)
-        except ValueError:
-            return False
-        return True
-
-    if value.count(":") > 1:
-        return False
-    host, separator, port = value.partition(":")
-    if separator and not _MATRIX_PORT_PATTERN.fullmatch(port):
-        return False
-    if not host or len(host) > 255:
-        return False
-    if host.count(".") == 3 and all(part.isdigit() for part in host.split(".")):
-        try:
-            ipaddress.IPv4Address(host)
-        except ValueError:
-            return False
-        return True
-    if not _MATRIX_DNS_NAME_PATTERN.fullmatch(host):
-        return False
-    return all(
-        label
-        and len(label) <= 63
-        and not label.startswith("-")
-        and not label.endswith("-")
-        for label in host.split(".")
-    )
-
-
-def resolve_matrix_platform_turn_allowed_room_id(value: Any) -> Optional[str]:
-    """Return one valid Matrix room ID, or ``None`` to disable the route."""
-    if not isinstance(value, str) or value != value.strip():
-        return None
-    if not value.startswith("!") or "\x00" in value:
-        return None
-    try:
-        if len(value.encode("utf-8")) > 255:
-            return None
-    except UnicodeEncodeError:
-        return None
-
-    opaque_id = value[1:]
-    if ":" not in opaque_id:
-        return value if _DOMAINLESS_MATRIX_ROOM_ID_PATTERN.fullmatch(value) else None
-    localpart, server_name = opaque_id.split(":", 1)
-    if not localpart or not _is_valid_matrix_server_name(server_name):
-        return None
-    return value
-
 
 def _env_multiplex_profiles_override() -> bool | None:
     """GATEWAY_MULTIPLEX_PROFILES operator override: True/False for a recognized token.
@@ -820,7 +748,6 @@ class GatewayConfig:
     on_all_adapters_down: str = "exit"  # "exit" | "stay_alive"; GATEWAY_ON_ALL_ADAPTERS_DOWN overrides
     unauthorized_dm_behavior: str = "pair"  # UNAUTHORIZED_DM_BEHAVIORS
     unauthorized_dm_decline_message: str = ""  # "decline" reply text; empty → DEFAULT_UNAUTHORIZED_DM_DECLINE_MESSAGE
-    matrix_platform_turn_allowed_room_id: Optional[str] = DEFAULT_MATRIX_PLATFORM_TURN_ALLOWED_ROOM_ID
     streaming: StreamingConfig = field(default_factory=StreamingConfig)
     # Prune SessionEntry records older than this (a resumed chat gets a fresh session). 0 = off.
     session_store_max_age_days: int = 90
@@ -839,11 +766,9 @@ class GatewayConfig:
         "room_link_url", "systemd_watchdog_seconds", "loop_watchdog",
         "loop_watchdog_probe_interval_s", "loop_watchdog_probe_timeout_s",
         "loop_watchdog_max_strikes", "unauthorized_dm_behavior", "unauthorized_dm_decline_message",
-        "matrix_platform_turn_allowed_room_id",
     )
 
     def __post_init__(self) -> None:
-        self.matrix_platform_turn_allowed_room_id = resolve_matrix_platform_turn_allowed_room_id(self.matrix_platform_turn_allowed_room_id)
         self.systemd_watchdog_seconds = coerce_systemd_watchdog_seconds(self.systemd_watchdog_seconds)
 
     def get_connected_platforms(self) -> list[Platform]:
@@ -979,7 +904,6 @@ class GatewayConfig:
             max_concurrent_sessions=max_concurrent_sessions,
             unauthorized_dm_behavior=_normalize_choice(data.get("unauthorized_dm_behavior"), UNAUTHORIZED_DM_BEHAVIORS, "pair"),
             unauthorized_dm_decline_message=str(data.get("unauthorized_dm_decline_message") or "").strip(),
-            matrix_platform_turn_allowed_room_id=data.get("matrix_platform_turn_allowed_room_id", DEFAULT_MATRIX_PLATFORM_TURN_ALLOWED_ROOM_ID),
             streaming=StreamingConfig.from_dict(data.get("streaming", {})),
             session_store_max_age_days=session_store_max_age_days,
             profile_routes=parse_profile_routes(data.get("profile_routes") or []),
