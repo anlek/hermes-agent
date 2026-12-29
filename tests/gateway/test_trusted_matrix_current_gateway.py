@@ -43,7 +43,7 @@ def make_gateway(runner=None):
         state_store=MemoryStateStore(),
         get_state_event=AsyncMock(return_value={"algorithm": "m.megolm.v1.aes-sha2"}),
         send_message_event=AsyncMock(
-            side_effect=lambda *args: (
+            side_effect=lambda *args, txn_id=None: (
                 "$input"
                 if args[2].get("body", "").startswith("Andrew (spoken):")
                 else "$answer"
@@ -186,7 +186,7 @@ async def test_refused_native_admission_does_not_wait_for_http_timeout():
     # during the transport await after preflight, as during a disconnect/replacement.
     matrix.set_message_handler(AsyncMock(return_value="never runs"))
 
-    async def send_then_disconnect(*_args):
+    async def send_then_disconnect(*_args, txn_id=None):
         matrix.set_message_handler(None)
         return "$input"
 
@@ -369,7 +369,7 @@ async def test_busy_shared_runtime_trusted_turn_completes_its_http_caller():
     final_entered, release = asyncio.Event(), asyncio.Event()
     answers = []
 
-    async def send(room, kind, content):
+    async def send(room, kind, content, txn_id=None):
         text = content.get("body", "")
         if text == "first answer":
             final_entered.set()
@@ -493,7 +493,7 @@ async def test_spoken_request_never_overtakes_earlier_typed_text(monkeypatch):
     sending, release = asyncio.Event(), asyncio.Event()
     original = matrix._client.send_message_event.side_effect
 
-    async def send(*args):
+    async def send(*args, txn_id=None):
         if args[2].get("body") == "answer to Andrew (spoken): first":
             sending.set()
             await release.wait()
@@ -590,7 +590,7 @@ async def spoken_behind_typed(runner, matrix, hold, scenario):
     original = matrix._client.send_message_event.side_effect
     reacting, go = asyncio.Event(), asyncio.Event()
 
-    async def send(*args):
+    async def send(*args, txn_id=None):
         if args[2].get("m.relates_to", {}).get("event_id") == "$input" and not go.is_set():
             reacting.set()
             await go.wait()
