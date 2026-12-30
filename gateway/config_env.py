@@ -420,10 +420,6 @@ def _apply_env_overrides(config: GatewayConfig, *, only: Optional[Platform] = No
     _enable_plugin_platforms_from_env(config, entries)
     _relay(config)
     _scrub_explicit_markers(config)
-    from gateway.config import MATRIX_PLATFORM_TURN_ALLOWED_ROOM_ID_ENV, resolve_matrix_platform_turn_allowed_room_id, _getenv
-    room = _getenv(MATRIX_PLATFORM_TURN_ALLOWED_ROOM_ID_ENV, None)
-    if room is not None:
-        config.matrix_platform_turn_allowed_room_id = resolve_matrix_platform_turn_allowed_room_id(room)
 
 
 def builtin_platform_status(platform_id: str, yaml_cfg: dict) -> Optional[tuple[bool, bool]]:

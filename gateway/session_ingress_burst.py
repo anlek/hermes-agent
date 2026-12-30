@@ -225,10 +225,3 @@ def discard_busy_burst(adapter, session_key):
         burst.timer.cancel()
         settle_busy_arrival(burst.head, discarded=True)
         burst.done.done() or burst.done.set_result(None)
-
-
-def inputs_pending(adapter, session_key):
-    """Busy input for the route that arrived but is not committed yet: a held or committing burst,
-    one still in busy dispatch (``_busy_arrivals``) or one released before its commit."""
-    return (holds_busy_burst(adapter, session_key) or adapter.__dict__.get('_busy_arrivals', {}).get(session_key)
-            or session_key in adapter.__dict__.get('_uncommitted_inputs', {}).values())

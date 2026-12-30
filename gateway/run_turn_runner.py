@@ -469,10 +469,6 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
         # delivery, or a final that arrives as commentary (codex app-server) suppresses the reply.
         want_interim_messages = (bool(ctx.interim_assistant_messages_enabled) and not ctx.scheduled_heartbeat
                                  and not held and not _finite_viewer_turn())
-        external_turn = getattr(ctx.source, "_external_turn_force_non_streaming", False)
-        want_stream_deltas = want_stream_deltas and not external_turn
-        want_interim_messages = want_interim_messages and not external_turn
-        external_delta = getattr(ctx.source, "_external_turn_stream_delta_callback", None)
         if want_stream_deltas or want_interim_messages:
             try:
                 from gateway.stream_consumer import GatewayStreamConsumer
@@ -528,12 +524,12 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
             ctx.seal_streamed_reply = seal_streamed_reply
 
-        if delta_sinks or self._approval_owner is not None or callable(external_delta):
+        if delta_sinks or self._approval_owner is not None:
             def stream_delta_cb(text: Optional[str]) -> None:
                 nonlocal segment_has_deltas
                 if not ctx._run_still_current():
                     return
-                delivered = bool(delta_sinks) or callable(external_delta)
+                delivered = bool(delta_sinks)
                 if text is not None:
                     delivered = self._publish_execution("message.delta", {"text": text}) or delivered
                     if text:
@@ -547,8 +543,6 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
                     self._publish_execution("message.delta", {"text": None})
                 for sink in delta_sinks:
                     sink.on_delta(text)
-                if callable(external_delta):
-                    external_delta(text)
                 if text is not None and (not delivered or _finite_viewer_turn()):
                     # Nobody the user is looking at saw this text: no live viewer/observer/adapter
                     # sink, or a finite (`-z`, `chat -q`) viewer, which prints the terminal reply
@@ -558,7 +552,7 @@ class TurnRunner(GatewayTurnProgressMixin, GatewaySessionAgentMixin):
 
         def interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
             nonlocal segment_has_deltas
-            if not ctx._run_still_current() or external_turn:
+            if not ctx._run_still_current():
                 return
             unseen = False
             if str(text or "").strip():

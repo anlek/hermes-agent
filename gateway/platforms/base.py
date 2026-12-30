@@ -2748,19 +2748,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             return
         await self.stop_typing(chat_id)
 
-    @staticmethod
-    def _delivery_cancelled(metadata: Optional[dict[str, Any]]) -> bool:
-        """Return whether an internal trusted delivery has been cancelled."""
-
-        cancel_check = (metadata or {}).get("_external_turn_cancel_check")
-        if not callable(cancel_check):
-            return False
-        try:
-            return bool(cancel_check())
-        except Exception:
-            logger.warning("Trusted delivery cancellation check failed", exc_info=True)
-            return True
-
     async def send_multiple_images(
         self, chat_id: str, images: list[tuple[str, str]],
         metadata: Optional[dict[str, Any]] = None, human_delay: float = 0.0) -> SendResult:
@@ -2772,8 +2759,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         for image_url, alt_text in images:
             if human_delay > 0:
                 await asyncio.sleep(human_delay)
-            if self._delivery_cancelled(metadata):
-                return
             try:
                 logger.info("[%s] Sending image: %s (alt=%d chars)", self.name,
                             safe_url_for_log(image_url), len(alt_text or ""))
@@ -2884,9 +2869,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         byte-identical). When hidden, preserve the media failure even if the independent
         caption itself was delivered.
         """
-        if callable(cancel_check := (metadata or {}).get("_external_turn_cancel_check")):
-            # A cancelled trusted turn posts neither the caption nor the warning (the send checks it).
-            shown_metadata = {**(shown_metadata or {}), "_external_turn_cancel_check": cancel_check}
         result = await self.emit_warning(chat_id, f"{caption}\n{notice}" if caption else notice,
                                          reply_to=reply_to, metadata=shown_metadata)
         if result is not None:
@@ -3404,8 +3386,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         """Send with exponential-backoff retry on transient network errors; permanent
         failures fall back to a plain-text send, exhausted retries notify the user."""
         async def _send(text: str) -> SendResult:
-            if self._delivery_cancelled(metadata):
-                return SendResult(success=False, error="turn_cancelled")
             return await self.send(chat_id=chat_id, content=text, reply_to=reply_to, metadata=metadata)
         tried, as_file = await try_reply_file(self, chat_id, content, reply_to=reply_to, metadata=metadata)
         if as_file or tried:  # past MAX_SPLIT_MESSAGES: one file; a failed upload never retried as a file (#152012)
@@ -3516,9 +3496,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             # Part of a split payload is already on screen; a plain-text re-send of the whole would duplicate it.
             logger.warning("[%s] Send failed after partial delivery: %s — not re-sending as plain text", self.name, error_str)
             return result
-        if callable((metadata or {}).get("_external_turn_cancel_check")):
-            # A trusted Talk to Helix turn must deliver its exact answer or nothing; no plain-text rewrite.
-            return result
         logger.warning("[%s] Send failed: %s — trying plain-text fallback", self.name, error_str)
         fallback_result = await self._send_plain_fallback(chat_id, content, reply_to=reply_to, metadata=metadata)
         if not fallback_result.success:
@@ -3581,10 +3558,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         return result
 
     def _can_merge_text_debounce_events(self, existing: MessageEvent, event: MessageEvent) -> bool:
-        """Same sender, and not replies to different messages (a merged event keeps one reply).
-        Never mutate a fingerprinted HTTP (Talk to Helix) turn."""
-        if any((candidate.metadata or {}).get("external_turn_request_id") for candidate in (existing, event)):
-            return False
+        """Same sender, and not replies to different messages (a merged event keeps one reply)."""
         return existing.same_burst_sender(event) and not existing.reply_context_conflicts(event)
 
     def _pending_takes_text(self, pending: MessageEvent, event: MessageEvent) -> bool:
@@ -3758,9 +3732,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             self._pending_messages.pop(session_key, None)
             self._discard_text_debounce(session_key)
         if release_guard:
-            replacement_owner = self._session_tasks.get(session_key)
-            if replacement_owner is None or replacement_owner is task:
-                self._release_session_guard(session_key)
+            self._release_session_guard(session_key)
 
     async def _drain_pending_after_session_command(
         self, session_key: str, command_guard: asyncio.Event) -> None:
@@ -3840,32 +3812,13 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 owners.append(delivery_adapter)
         return owners
 
-    def _holds_queued_event(self, event: MessageEvent, session_key: str) -> bool:
-        """Whether *event* itself waits in a pending slot or the runner's FIFO overflow for ``session_key``."""
-        overflow_of = getattr(self.gateway_runner, "_overflow_queue", None)
-        overflow = overflow_of(session_key) if callable(overflow_of) else None
-        return (any(owner._pending_messages.get(session_key) is event
-                    for owner in self._pending_recovery_owners(event, session_key))
-                or any(queued is event for queued in overflow or ()))
-
     async def _handle_message_while_active(self, event: MessageEvent, session_key: str) -> None:
         """Route a message that arrived while ``session_key`` is busy: bypass
         commands / clarify replies dispatch inline, everything else is queued."""
-        # The shared runtime's durable FIFO replaces the adapter's busy-message slot. A trusted turn
-        # keeps the slot: only its drain (_process_message_in_task) resolves the HTTP caller's future.
-        trusted = event.internal and (event.metadata or {}).get("external_turn_request_id")
-        if self._shared_runtime_owns_input(event) and not trusted:
+        # The shared runtime's durable FIFO replaces the adapter's busy-message slot.
+        if self._shared_runtime_owns_input(event):
             from gateway.session_ingress_burst import dispatch_busy_burst
-            # Counted until it is held, committed or released behind an earlier commit: a spoken
-            # request waits for it (``_wait_for_earlier_input``).
-            arrivals = _lazy_attr(self, "_busy_arrivals", dict)
-            arrivals[session_key] = arrivals.get(session_key, 0) + 1
-            try:
-                await dispatch_busy_burst(self, event, session_key)  # main's photo/text burst merge
-            finally:
-                arrivals[session_key] -= 1
-                if not arrivals[session_key]:
-                    del arrivals[session_key]
+            await dispatch_busy_burst(self, event, session_key)  # main's photo/text burst merge
             return
         # Bypass commands run inline (queued, /new would leak as user text and /approve, /deny deadlock on
         # Event.wait); never via _process_message_background, whose cleanup races the running task (#4926).
@@ -3891,7 +3844,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         # discarded.  Same shape as the /approve deadlock fix (PR #4926): agent thread
         # blocked on Event.wait, message must reach the resolver before being a new turn.
         # See #4926.
-        if not cmd and event.allow_gateway_control and not trusted:
+        if not cmd and event.allow_gateway_control:
             try:
                 from approval import clarify_gateway as _clarify_mod
                 _has_text_clarify = _clarify_mod.get_pending_for_session(
@@ -4042,7 +3995,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 result = await self.send_video(chat_id=chat_id, video_path=path, metadata=metadata)
             else:
                 result = await self.send_document(chat_id=chat_id, file_path=path, metadata=metadata)
-            if not result.success and not self._delivery_cancelled(metadata):
+            if not result.success:
                 logger.warning("[%s] Failed to send %s (%s): %s", self.name,
                                "media" if media_tag else "local file", ext, result.error)
                 if not (isinstance(result.raw_response, dict) and result.raw_response.get("failure_notice_sent")):
@@ -4055,8 +4008,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         for path, is_voice, media_tag in queue:
             if human_delay > 0:
                 await asyncio.sleep(human_delay)
-            if self._delivery_cancelled(metadata):
-                return
             try:
                 record_delivery(await _send_one(path, is_voice=is_voice, media_tag=media_tag))
             except Exception as err:
@@ -4119,28 +4070,14 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
 
     async def _send_final_text(
         self, event: MessageEvent, session_key: str, text_content: str, metadata: dict[str, Any],
-        is_ephemeral_response: bool, ephemeral_ttl: int, record_delivery: Callable) -> SendResult:
-        """Send the final text and report the result to the native turn lifecycle."""
-        external = (event.metadata or {}).get("external_turn_request_id")
-        if self._delivery_cancelled(metadata):
-            return SendResult(success=False, error="turn_cancelled")
-        if external:
-            delivery_adapter = self._final_delivery_adapter(event.source)
-            event.metadata["external_turn_delivery_started"] = True
-            try:
-                result = await delivery_adapter._send_with_retry(
-                    chat_id=event.source.chat_id, content=text_content,
-                    reply_to=_reply_anchor_for_event(event), metadata=metadata)
-            finally:
-                event.metadata["external_turn_delivery_finished"] = True
-        else:
-            result, delivery_adapter = await self.send_final_ledgered(
-                event, session_key, text_content, metadata,
-                reply_to=_reply_anchor_for_event(event), is_ephemeral_response=is_ephemeral_response)
+        is_ephemeral_response: bool, ephemeral_ttl: int, record_delivery: Callable) -> None:
+        """Normal-lane final: the ledger bracket plus the message-id owner's ephemeral delete."""
+        result, delivery_adapter = await self.send_final_ledgered(
+            event, session_key, text_content, metadata,
+            reply_to=_reply_anchor_for_event(event), is_ephemeral_response=is_ephemeral_response)
         record_delivery(result)
         if ephemeral_ttl and ephemeral_ttl > 0 and result.success and result.message_id:
             delivery_adapter._schedule_ephemeral_delete(event.source.chat_id, result.message_id, ephemeral_ttl)
-        return result
 
     async def _notify_turn_error(self, event: MessageEvent, e: BaseException) -> Optional[dict]:
         """Tell the user a turn failed rather than leaving radio silence (last resort:
@@ -4148,11 +4085,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         _thread_metadata = None
         try:
             _thread_metadata = _thread_metadata_for_event(event)
-            if (event.metadata or {}).get("external_turn_request_id"):  # a trusted turn may be cancelled
-                _thread_metadata = dict(_thread_metadata or {})
-                _thread_metadata["_external_turn_cancel_check"] = lambda: event.metadata.get("external_turn_cancelled", False)
-                if self._delivery_cancelled(_thread_metadata):
-                    return _thread_metadata
             # Only the policy reads bind the routed profile; the send stays in the launch scope
             # as before, so delivery bookkeeping keeps landing where boot-time recovery reads it.
             with self._media_delivery_scope(event.source):
@@ -4176,8 +4108,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         live = self._final_delivery_adapter(event.source)
         human_delay = live._get_human_delay()
         images, media_files, local_files = extracted.images, extracted.media_files, extracted.local_files
-        if self._delivery_cancelled(metadata):
-            return
         if images:
             logger.info("[%s] Extracted %d image(s) to send as attachments", self.name, len(images))
             await live._send_image_batch(event, images, metadata, human_delay, record_delivery)
@@ -4283,17 +4213,7 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
 
     async def _process_message_in_task(self, event: MessageEvent, session_key: str) -> None:
         """Body of ``_process_message_background``."""
-        active_events = self.__dict__.setdefault("_active_session_events", {})
-        active_events[session_key] = event
-        external_request_id = (event.metadata or {}).get("external_turn_request_id")
-        external_error = "matrix_turn_incomplete"
-        external_result = None
-        external_answer = None
-
-        def cancelled():
-            return bool(external_request_id and event.metadata.get("external_turn_cancelled"))
-
-        delivery_attempted = delivery_succeeded = requeued = False  # feeds the processing-complete hook
+        delivery_attempted = delivery_succeeded = False  # feeds the processing-complete hook
 
         def _record_delivery(result):
             nonlocal delivery_attempted, delivery_succeeded
@@ -4313,32 +4233,15 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
             handler = self._message_handler
             if handler is None:
                 raise RuntimeError("Message handler unavailable")
-            if not getattr(event, "_requeued_after_start", False):  # a requeued spoken turn reacts once
-                await self._run_processing_hook("on_processing_start", event)
-            event._requeued_after_start = False
+            await self._run_processing_hook("on_processing_start", event)
             event._turn_marker_handoff = self.gateway_runner is not None  # it can release the marker
-            if cancelled():
-                return
-            if external_request_id:
-                from gateway.trusted_matrix_turn import ensure_external_turn_available, ExternalTurnUnavailable
-                try:
-                    ensure_external_turn_available(self.gateway_runner)
-                except ExternalTurnUnavailable as exc:
-                    external_error = exc.code
-                    return
             response = await handler(event)
-            # Handed back to a queue (its session busy elsewhere): the run that takes it out answers its caller.
-            requeued = bool(external_request_id) and not response and self._holds_queued_event(event, session_key)
             generation = getattr(interrupt_event, "_hermes_run_generation", None)
-            if cancelled():
-                return
             # A muted diagnostic wake ran for the session; its reply is not presented. The
             # policy read binds the routed profile; delivery itself stays in the launch scope.
             with self._media_delivery_scope(event.source):
                 if diagnostic_wake_muted(event):
                     response = None
-            if external_request_id and not response:
-                external_error = "agent_no_response"
             is_ephemeral_response = isinstance(response, EphemeralReply)
             # Unwrap EphemeralReply for downstream text processing; TTL applies after send.
             response, _ephemeral_ttl = self._unwrap_ephemeral(response)
@@ -4356,10 +4259,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 text_content, media_files = extracted.text_content, extracted.media_files
                 # Final content gets notify=True; typing metadata stays unmarked (thread-strict).
                 _final_thread_metadata = _mark_notify_metadata(_thread_metadata)
-                if external_request_id:
-                    _final_thread_metadata["_external_turn_cancel_check"] = cancelled
-                if cancelled():
-                    return
                 _tts_paths, _tts_requested_path = [], None
                 if self._wants_auto_tts(
                         event, session_key, interrupt_event, text_content, media_files):
@@ -4382,31 +4281,22 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                         or _tts_paths or _tts_caption_delivered:
                     self.pause_typing_for_chat(event.source.chat_id)
                 if text_content and not _tts_caption_delivered and not voice_only:
-                    external_result = await self._send_final_text(
+                    await self._send_final_text(
                         event, session_key, text_content, _final_thread_metadata,
                         is_ephemeral_response, _ephemeral_ttl, _record_delivery)
-                    external_answer = text_content
-                if cancelled():
-                    return
                 await self._deliver_attachments(
                     event, extracted, _final_thread_metadata,
                     anything_sent=delivery_attempted or _tts_caption_delivered or voice_only,
                     record_delivery=_record_delivery)
-                if external_request_id and not cancelled() and external_result is not None and external_result.success and external_result.message_id:
-                    self.gateway_runner._resolve_external_turn(event, answer=external_answer, reply_event_id=external_result.message_id)
-                elif external_request_id:
-                    external_error = "matrix_reply_delivery_failed"
             await self._release_turn_marker(event)
             processing_ok = delivery_succeeded if delivery_attempted else (not response or voice_only)
             # Clean up the per-turn streaming-TTS flag.
             self._streaming_tts_completed_turns.discard(self._streaming_tts_turn_key(
                 session_key, getattr(interrupt_event, "_hermes_run_generation", None),
                 event=event) or "")
-            event._requeued_after_start = requeued  # its real run completes the reactions
-            if not requeued:
-                await self._run_processing_hook(
-                    "on_processing_complete", event,
-                    ProcessingOutcome.SUCCESS if processing_ok else ProcessingOutcome.FAILURE)
+            await self._run_processing_hook(
+                "on_processing_complete", event,
+                ProcessingOutcome.SUCCESS if processing_ok else ProcessingOutcome.FAILURE)
             await self._flush_text_debounce_now(session_key)
             if session_key in self._pending_messages:
                 pending_event = self._pending_messages[session_key]
@@ -4420,7 +4310,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 self._spawn_drain_task(pending_event, session_key, delay=delay)
                 return  # Drain task owns the session now.
         except asyncio.CancelledError:
-            external_error = "turn_cancelled"
             expected = asyncio.current_task() in self._expected_cancelled_tasks
             outcome = ProcessingOutcome.CANCELLED if expected else ProcessingOutcome.FAILURE
             await self._run_processing_hook("on_processing_complete", event, outcome)
@@ -4430,24 +4319,16 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
                 abandoned = True
                 turn_context.run(abandon_processing, self, event)
                 raise GeneratorExit from e
-            external_error = "agent_failed"
             await self._run_processing_hook("on_processing_complete", event, ProcessingOutcome.FAILURE)
             logger.error("[%s] Error handling message: %s", self.name, e, exc_info=True)
-            if not cancelled():
-                await self._notify_turn_error(event, e)
+            await self._notify_turn_error(event, e)
             from hermes_cli.config_backend import ConfigBackendUnavailable as _outage  # this turn only
             if isinstance(e, (SystemExit, KeyboardInterrupt)) and not isinstance(e, _outage):  # rest contained
                 raise
         finally:
             cleanup.close()
             async def finish(owned=True):  # not owned: event-only cleanup, a newer guard keeps the session
-                try:
-                    await self._release_turn_marker(event)
-                finally:  # event-scoped, so also when not owned; a failed marker release still answers
-                    if external_request_id and not requeued:
-                        self.gateway_runner._resolve_external_turn(event, error_code="turn_cancelled" if cancelled() else external_error)
-                    if active_events.get(session_key) is event:
-                        active_events.pop(session_key, None)
+                await self._release_turn_marker(event)
                 event._turn_marker_handoff = False  # a later run of this object clears its own marker
                 run_gen = getattr(interrupt_event, "_hermes_run_generation", None) if generation is None else generation
                 if not owned:
@@ -4580,9 +4461,6 @@ class BasePlatformAdapter(_SessionModelSettingsMixin, ABC):
         with contextlib.suppress(Exception):  # flush pending messages to disk before clearing
             from gateway.shutdown_flush import flush_pending_to_file
             flush_pending_to_file(self._pending_messages, reason="adapter_shutdown")
-        for queued in self._pending_messages.values():  # a discarded spoken turn's HTTP caller stops waiting
-            if (queued.metadata or {}).get("external_turn_request_id") and self.gateway_runner is not None:
-                self.gateway_runner._resolve_external_turn(queued, error_code="matrix_disconnected")
         for state in self._text_debounce_store().values():
             state.cancel_timer()
         for bucket in (self._background_tasks, self._expected_cancelled_tasks, self._session_tasks,

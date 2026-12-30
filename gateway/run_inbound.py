@@ -685,7 +685,6 @@ class GatewayInboundMixin(
         ``messaging:*`` rows and their goal reminders first (other automation, LOCAL/API input
         and ``unknown`` rows are untouched; settled silently, no pause notice), then interrupts the
         claimed generation: a turn still constructing its agent latches the Stop for adopt_agent."""
-        await self._stop_spoken_requests(_quick_key)  # spoken requests submitted before the command
         from gateway.session_authorities import active_authority
         authority = active_authority(self)
         sid = authority.logical_owner(self.session_store.peek_session_id(_quick_key)) if authority else None
@@ -1475,8 +1474,6 @@ class GatewayInboundMixin(
             _ended, _early_reply = await self._hm_before_turn(event, source, _quick_key, is_internal, _run_generation)
             if _ended:
                 return _early_reply
-            if (event.metadata or {}).get("external_turn_cancelled"):
-                return None  # a spoken request that timed out or was stopped while it waited here
             try:
                 _agent_result = await self._handle_message_with_agent(event, source, _quick_key, _run_generation)
             except TurnLeaseTimeoutError as exc:
