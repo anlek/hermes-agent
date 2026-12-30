@@ -1073,7 +1073,8 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
                 raise RuntimeError("Matrix E2EE store directory is not configured")
             mkdir_under_hermes_home(self._store_dir)
             phase = "create"
-            self._crypto_store_lock = await lock_crypto_store(self._crypto_db_path)
+            from plugins.platforms.matrix.crypto_store import _opened_path, open_crypto_store
+            self._crypto_store_lock = await lock_crypto_store(_opened_path(f"sqlite:///{self._crypto_db_path}"))
             if self._crypto_store_lock is None:
                 logger.error("Matrix: another client is using the key store %s; not connecting beside it",
                              self._crypto_db_path)
@@ -1081,7 +1082,6 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
             if (self._store_dir / "crypto_store.pickle").exists():  # pre-SQLite era
                 logger.info("Matrix: removing legacy crypto_store.pickle (migrated to SQLite)")
                 (self._store_dir / "crypto_store.pickle").unlink()
-            from plugins.platforms.matrix.crypto_store import open_crypto_store
             self._crypto_opening = asyncio.ensure_future(open_crypto_store(
                 self._crypto_db_path, self._user_id or "hermes", client.device_id or "",
                 client.device_id or self._device_id or "default",
@@ -1250,11 +1250,17 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
     async def _close_crypto_store(self) -> None:
         opening, lock = getattr(self, "_crypto_opening", None), getattr(self, "_crypto_store_lock", None)
         self._crypto_db = self._crypto_opening = self._crypto_store_lock = None
-        try:
+
+        async def close() -> None:
             if opening:
                 await asyncio.wait([opening])  # it may still be converting the store; a failed one closed it itself
                 if not opening.cancelled() and not opening.exception():
                     await opening.result()[0].stop()
+        try:
+            try:
+                await close()
+            except asyncio.CancelledError:  # the loop is ending: it cancels each task once, then waits for it
+                await close()
         except Exception:
             logger.debug("Matrix: could not close crypto DB on disconnect", exc_info=True)
         finally:
