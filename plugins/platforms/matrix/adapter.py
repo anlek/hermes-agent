@@ -1679,16 +1679,9 @@ class MatrixAdapter(MatrixMentionPolicy, BasePlatformAdapter):
         encrypted_file = None
         try:
             encrypted = await self._room_needs_encrypted_upload(room_id)
-        except Exception:
-            return SendResult(success=False, error="room_encryption_state_unavailable")
-        if encrypted:
-            try:
+            if encrypted:
                 from mautrix.crypto.attachments import encrypt_attachment
                 upload_data, encrypted_file = encrypt_attachment(data)
-            except Exception as exc:
-                logger.error("Matrix: attachment encryption failed: %s", exc)
-                return SendResult(success=False, error=str(exc))
-        try:
             mxc_url = await self._client.upload_media(
                 upload_data, mime_type="application/octet-stream" if encrypted else content_type,
                 filename=None if encrypted else filename, size=len(upload_data))
